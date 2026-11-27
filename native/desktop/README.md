@@ -81,6 +81,14 @@ The build script deploys Qt frameworks/plugins into this arm64 bundle, adds the
 application icon and verifies its local ad-hoc signature. The bundle is not a
 notarized public release.
 
+Always build the macOS bundle through `make build-desktop`/`build.sh`. A bare
+`cmake --build output/desktop/build` relinks the executable against Homebrew Qt
+without re-running `macdeployqt`, so the executable and the deployed plugins in
+`Contents/Frameworks` load two different Qt copies and the application aborts in
+`QGuiApplicationPrivate::createPlatformIntegration()` instead of opening. Re-run
+`make build-desktop` after a manual CMake build; `Helios --version` is the quick
+check that platform initialisation succeeds.
+
 On Omarchy, use the normal distribution update process and then install development
 dependencies, leaving the existing GPU driver unchanged:
 

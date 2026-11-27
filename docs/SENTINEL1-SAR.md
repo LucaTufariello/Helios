@@ -39,6 +39,13 @@ Optional environment variables: `HELIOS_SAR_PYTHON` chooses the interpreter for 
 
 Install SNAP separately from ESA, then open **SAR → Processing engine setup** and choose the environment's `bin/python3` and SNAP's `bin/gpt`. Helios saves these non-secret configuration paths locally. External tools are not bundled into `Helios.app`; distributing SNAP/GDAL/Python alongside the app would require separate packaging, licensing and signing work. SNAP has its own GPL licensing; the project's MIT license does not replace dependency or data licenses.
 
+macOS ships an unrelated program also called `gpt` at `/usr/sbin/gpt` (its GUID
+partition-table tool). It cannot read a SNAP graph, so it is never preselected as
+the SNAP engine and a stored value pointing at it is cleared. Select the `bin/gpt`
+inside the SNAP installation instead — for the ESA macOS installer that is
+`/Applications/snap/bin/gpt`. The worker now names the engine in its failure
+message when no SNAP 14+ installation is found next to the selected executable.
+
 ## Search and download inside Helios
 
 The SAR panel has two native workflows: **Find & download** and **Process & results**. No browser renderer, web server, additional download dependency or paid API is used.
@@ -108,6 +115,43 @@ SNAP has a 512 MiB tile cache, four worker threads and a six-hour job timeout. I
 Cancellation terminates the Python worker, whose handler terminates the GPT process group, escalates to SIGKILL if necessary, and cleans extracted/intermediate/partial output files. Success also deletes intermediates; diagnostics, reproducible graph template, structured `events.jsonl` and the result record remain. Interrupted active jobs are recovered on app startup only when their recorded worker PID is confirmed gone, preserving a still-running worker from another app instance. PID reuse can defer recovery rather than risking deletion. User inputs are never deleted.
 
 These checks reduce common file admission risks; they are not a sandbox or a proof that native/JVM TIFF/XML/SAR decoders are immune to malicious content. Processing runs with the local user's permissions. Distribution to untrusted multi-user environments would need a restricted worker and additional resource/security isolation. No multi-user upload service is introduced here.
+
+## Sea surface and small targets
+
+Terrain correction runs with SNAP's sea no-data option **off**
+(`nodataValueAtSea=false`). With it on, the operator replaces every pixel at sea
+level with the no-data value: the water goes transparent, and every vessel,
+wake and offshore structure in it disappears from the product. That is a
+processing artifact, not an absence of targets, and it defeats the main marine
+use case. The sea is therefore kept, at its genuinely low backscatter: calmer
+water returns roughly −25 dB to −40 dB at the incidence angles of a GRD swath,
+so it renders dark by physics, with bright ships against it.
+
+Finding vessels in that dark water:
+
+- Use a **fixed display window** (Raw GRD processing → *Fixed display window*, e.g. −25 to
+  −10 dB) rather than the automatic 2–98 % percentile stretch. The automatic
+  stretch always fills the whole black-to-white ramp with whatever the scene
+  contains, so a water-dominated scene renders as mid-grey water; a fixed window
+  keeps water dark and lets a hull saturate to white. The window applies to a
+  single-polarization product and is recorded in the result metadata.
+- Prefer **VV**. Co-polarized returns are stronger than VH for metal hulls at
+  sea; VH is more useful for land cover and ice discrimination.
+- Use the **scientific raster** (`*-db.tif`, 10–100 m spacing), not the preview.
+  A 200 m vessel is 2–20 pixels there; in a bounded 2048-pixel preview of a
+  340 km swath one pixel is ~170 m.
+- The display preview **multi-looks** each downsampled cell (the cell mean), so
+  water renders at its own grey level instead of the brightest speckle sample in
+  the cell — a per-cell maximum lifts the sea by 6–7 dB and paints it light grey.
+  A cell containing a pixel that **saturates the display window** keeps that full
+  brightness, so a metal hull or corner reflector survives the reduction as a
+  white pixel. Set the window so the water cannot saturate (check the water
+  level against the *Export scientific GeoTIFF* values; a windy sea near −21 dB
+  stays dark with a −22…−8 dB window, while −25…−10 suits calmer water). The
+  preview remains a display image; measure on the GeoTIFF.
+- A single pass proves nothing on its own. Compare dated acquisitions, and treat
+  an object that appears and disappears as a candidate rather than a confirmed
+  vessel.
 
 ## Validation and current limits
 

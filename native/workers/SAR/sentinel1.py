@@ -310,7 +310,10 @@ def build_graph(manifest, output, options):
          # SNAP's WGS84(DD) selects longitude/latitude axes and degree spacing.
          # EPSG:4326 triggers a zero tile width in SNAP 14.0.1 terrain correction
          # on a real GRD product. The exported CRS is still checked as EPSG:4326.
-         'mapProjection': 'WGS84(DD)', 'nodataValueAtSea': True,
+         'mapProjection': 'WGS84(DD)',
+         # Keep the sea. SNAP's sea no-data option erases every ocean pixel, which
+         # removes the low backscatter water as well as the vessels in it.
+         'nodataValueAtSea': False,
          'saveSelectedSourceBand': True, 'applyRadiometricNormalization': False})
     terrain_node = previous
     for pol in options['polarizations']:
@@ -352,6 +355,51 @@ def composite_channels(vv_db, vh_db):
     return np.stack([vv_db, vh_db, vv_db - vh_db])
 
 
+def preview_reduce(dataset, height, width):
+    """Reduce a display raster to a bounded preview without lifting the water.
+
+    Distributed targets are multi-looked: each preview cell holds the mean of
+    its source pixels, so water renders at its own grey level instead of the
+    brightest speckle sample in the cell. The expected maximum of ~64 speckle
+    samples sits 6-7 dB above the mean, which is why a per-cell maximum paints
+    a light-grey mottled sea and buries the contrast the analyst chose the
+    display window for.
+
+    A cell whose brightest source pixel saturates the display window (255)
+    keeps that full brightness, so a metal hull or corner reflector survives
+    the reduction as a white pixel instead of being averaged into its cell.
+    Saturation is the display contract: with the recommended fixed window a
+    ship saturates and the sea cannot. The preview stays a display image, not
+    a measurement.
+
+    The application stretches the preview across the product bounds, so preview
+    cell (y, x) must cover exactly rows [rows*y/height, rows*(y+1)/height) and
+    columns [cols*x/width, cols*(x+1)/width) of the source grid. Uniform blocks
+    of ceil(rows/height) pixels would only match that mapping when the ratio is
+    an integer; otherwise the content shears up to a full cell (~20 km on a real
+    GRD footprint) toward the far edges.
+    """
+    import numpy as np
+    from rasterio.enums import Resampling
+    from rasterio.windows import Window
+    rows, cols = dataset.height, dataset.width
+    if rows < height or cols < width:
+        # Upsampling never reduces a cell, so nearest keeps every point target.
+        return dataset.read(out_shape=(dataset.count, height, width), resampling=Resampling.nearest)
+    reduced = np.zeros((dataset.count, height, width), dtype='uint8')
+    starts = [cols * x // width for x in range(width)]
+    widths = np.array([cols * (x + 1) // width - cols * x // width for x in range(width)], dtype='float64')
+    for y in range(height):
+        top = rows * y // height
+        bottom = min(rows, max(top + 1, rows * (y + 1) // height))
+        strip = dataset.read(window=Window(0, top, cols, bottom - top))
+        maximum = np.maximum.reduceat(strip, starts, axis=2).max(axis=1)
+        sums = np.add.reduceat(strip.astype('uint32'), starts, axis=2).sum(axis=1)
+        mean = np.rint(sums / (widths * (bottom - top))).clip(0, 255).astype('uint8')
+        reduced[:, y, :] = np.where(maximum >= 255, np.uint8(255), mean)
+    return reduced
+
+
 def normalize_options(options, metadata):
     pols = options.get('polarizations', [])
     if not pols or len(pols) != len(set(pols)) or any(p not in metadata['polarizations'] for p in pols):
@@ -361,6 +409,20 @@ def normalize_options(options, metadata):
                   lowPercentile=float(options.get('lowPercentile', 2)), highPercentile=float(options.get('highPercentile', 98)))
     if not 10 <= result['pixelSpacing'] <= 100 or not 0 <= result['lowPercentile'] < result['highPercentile'] <= 100:
         raise SarError('Invalid pixel spacing or percentile limits.')
+    # A fixed display window keeps a chosen dB range on the black-to-white ramp.
+    # An automatic percentile stretch fills the ramp with whatever the scene
+    # contains, so a water-dominated scene renders as mid-grey water.
+    lowest, highest = options.get('displayMinDb'), options.get('displayMaxDb')
+    if (lowest is None) != (highest is None):
+        raise SarError('Set both display dB limits, or neither.')
+    if lowest is not None:
+        lowest, highest = float(lowest), float(highest)
+        if not (-60 <= lowest < highest <= 60) or highest - lowest < 2:
+            raise SarError('The display dB window must span at least 2 dB inside -60..60 dB.')
+        if len(pols) != 1:
+            raise SarError('A fixed display window needs a single polarization; the composite keeps '
+                           'its automatic stretch.')
+    result['displayMinDb'], result['displayMaxDb'] = lowest, highest
     statuses = {b.get('thermalNoiseCorrectionPerformed', False) for b in metadata.get('bands', []) if b['polarization'] in pols}
     if len(statuses) > 1:
         raise SarError('Selected bands have different thermal-noise correction states; process them separately.')
@@ -403,6 +465,9 @@ def render_outputs(calibrated_directory, destination, options, provenance=None):
         if set(sources) == {'VV', 'VH'}:
             channels['Composite'] = composite_channels(samples['VV'], samples['VH'])
         ranges = {p: [display_range(c, options['lowPercentile'], options['highPercentile']) for c in (a if a.ndim == 3 else [a])] for p, a in channels.items()}
+        if options.get('displayMinDb') is not None:
+            limits = [options['displayMinDb'], options['displayMaxDb']]
+            ranges = {p: [limits] * len(ranges[p]) for p in ranges}
         required = source.width*source.height*(12*len(sources)+(4 if len(sources)==2 else 0))
         if shutil.disk_usage(destination).free < required + 1024**3:
             raise SarError('Not enough free space for the geocoded scientific and display rasters.')
@@ -452,7 +517,7 @@ def render_outputs(calibrated_directory, destination, options, provenance=None):
         h, w = max(1, round(source.height*scale)), max(1, round(source.width*scale))
         for name in channels:
             with rio.open(destination / f'{name}-display.tif') as display:
-                rgba = display.read(out_shape=(4,h,w), resampling=Resampling.nearest)
+                rgba = preview_reduce(display, h, w)
             preview = f'{name}-preview.png'
             Image.fromarray(np.moveaxis(rgba, 0, -1)).save(destination / preview)
             outputs.append(dict(id=name, preview=preview, visualization=f'{name}-display.tif',
@@ -461,7 +526,10 @@ def render_outputs(calibrated_directory, destination, options, provenance=None):
                                 displayRanges=ranges[name], width=source.width, height=source.height))
         return outputs, dict(crs=source.crs.to_string(), dimensions=[source.width, source.height],
                              pixelSpacing=list(source.res), nodata=NODATA,
-                             percentileMethod='Nearest-neighbor sample of at most 512×512 valid dB pixels')
+                             displayWindow=(None if options.get('displayMinDb') is None
+                                            else [options['displayMinDb'], options['displayMaxDb']]),
+                             percentileMethod='Nearest-neighbor sample of at most 512×512 valid dB pixels',
+                             previewMethod='Per-cell mean; saturated point targets kept at full brightness')
 
 
 class SnapProcessor:
@@ -530,6 +598,10 @@ class SnapProcessor:
                     self.stop_child()
                     raise SarError('SNAP exceeded the diagnostic log size limit.')
             if self.child.returncode != 0:
+                # An unrecognised engine is the common failure: a program that is
+                # simply named "gpt" (macOS ships one) cannot read a SNAP graph.
+                if self.version.startswith('Unknown'):
+                    raise SarError('The selected SNAP GPT failed and no SNAP 14+ installation was found next to ' + str(self.executable) + '. Select ESA SNAP\'s own bin/gpt; macOS ships an unrelated /usr/sbin/gpt.')
                 raise SarError('SNAP processing failed. Check orbit/DEM availability, product integrity and engine compatibility. A bounded diagnostic log is retained locally.')
 
 

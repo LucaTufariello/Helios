@@ -114,6 +114,11 @@ and keyboard access.
   have their own coverage, availability and resolution limits.
 - **Marine, Sky and Ground:** grouped public sources including vessels, cables,
   aircraft, propagated satellite positions, infrastructure and environmental data.
+- **Cloud vision analysis:** an opt-in request that sends one linked optical
+  preview and a plain-language target to a hosted Mistral vision model, then
+  records accepted boxes as ordinary unreviewed observations. It needs a saved
+  API key and network access, and nothing is uploaded without an explicit
+  action. See the [cloud vision guide](docs/MISTRAL-VISION.md).
 - **Mission Control**: a separate window for mission areas, linked evidence,
   timelines, reviewed observations, notes, tasks and acquisition checks. Its
   actions update the shared map. **Areas** connects each site’s evidence, reference
@@ -167,6 +172,14 @@ are bounded display images.
 Native camera clips additionally use an explicit FFmpeg executable. Optional
 [CPU inference](docs/LOCAL-INFERENCE.md) has its own pinned Python requirements
 and model contract; it never downloads weights automatically.
+
+### Cloud vision analysis
+
+Optional [cloud vision analysis](docs/MISTRAL-VISION.md) needs a Mistral API key
+and network access. Save the key in **View → Cloud vision analysis…**; it lives
+in the operating-system credential store, never in the profile. The linked
+preview is uploaded only when you press **Analyze preview**, so treat the
+upload as a data-handling decision for that acquisition.
 
 ## Development and tests
 
@@ -225,6 +238,7 @@ recorded in migration status.
 - [Infrastructure change review](docs/SATELLITE-INFRASTRUCTURE-REVIEW.md)
 - [SAR quality and evaluation](docs/SAR-QUALITY-AND-MONITORING.md)
 - [Local object detection](docs/LOCAL-OBJECT-DETECTION.md)
+- [Cloud vision analysis with a hosted model](docs/MISTRAL-VISION.md)
 - [Local CPU assistance and model contracts](docs/LOCAL-INFERENCE.md)
 - [Source layers and native camera playback](native/desktop/DOMAIN-SOURCES.md)
 - [Map tools, annotations and workspace links](docs/MAP-TOOLS.md)

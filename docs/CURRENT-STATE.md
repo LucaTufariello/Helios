@@ -39,6 +39,10 @@ separate Mission Control sidebar. See the
   relative translation checks, derived corrected power rasters and analyst follow-up.
   See [monitoring](SITE-MONITORING.md). Real-data detection accuracy remains unevaluated.
 - Optional local model proposals with explicit model/source provenance and review.
+- Optional hosted vision analysis: one linked optical preview and a plain-language
+  target are sent to a Mistral vision model on request, and accepted boxes become
+  unreviewed observations with request, preview and response hashes. See
+  [cloud vision](MISTRAL-VISION.md).
 - Dated daily visualization, approximate solar terminator, annotation drawing and
   portable workspace/view links. Scientific acquisitions remain distinct from
   daily mosaics and display shaders.
@@ -70,6 +74,11 @@ limits include:
   has executed on a public optical preview, with zero proposals at the tested
   threshold; this is not aerial detector validation. Weights are not bundled or
   downloaded automatically. Optional NVIDIA/AMD inference remains unverified.
+- Hosted vision answers are model judgement over a downscaled preview: boxes are
+  not registered geometry and reported confidences are not calibrated
+  probabilities. Uploading an acquisition to a third-party inference service is
+  the analyst's data-handling decision; nothing is uploaded without an explicit
+  action.
 - Automations run while the app is open. There is no background daemon, cloud
   collaboration service or collaborative audit log.
 - Provider terms, credentials, quotas, delayed reports and unavailable coverage

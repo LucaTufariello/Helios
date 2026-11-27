@@ -106,6 +106,9 @@ class ProductTests(unittest.TestCase):
         self.assertEqual(sar.values(root, 'mapProjection'), ['WGS84(DD)'])
         self.assertEqual(sar.values(root, 'formatName'), ['GeoTIFF-BigTIFF']*2)
         self.assertNotIn('maskOutAreaWithoutElevation', graph)
+        # Sea pixels must survive terrain correction: SNAP's sea no-data option
+        # would erase the water and every vessel in it.
+        self.assertEqual(sar.values(root, 'nodataValueAtSea'), ['false'])
     def test_already_corrected_noise_is_not_removed_twice(self):
         metadata = {'polarizations':['VV'], 'bands':[{'polarization':'VV','thermalNoiseCorrectionPerformed':True}]}
         options = sar.normalize_options({'polarizations':['VV']}, metadata)
@@ -115,6 +118,24 @@ class ProductTests(unittest.TestCase):
     def test_invalid_options(self):
         for options in ({'polarizations':['HH']}, {'polarizations':['VV'], 'pixelSpacing':float('nan')}, {'polarizations':['VV'], 'lowPercentile':99,'highPercentile':2}):
             with self.assertRaises(sar.SarError): sar.normalize_options(options, {'polarizations':['VV']})
+    def test_fixed_display_window_validation_and_stretch(self):
+        metadata = {'polarizations':['VV','VH']}
+        options = sar.normalize_options({'polarizations':['VV'], 'displayMinDb':-25, 'displayMaxDb':-10}, metadata)
+        self.assertEqual([options['displayMinDb'], options['displayMaxDb']], [-25, -10])
+        # A water scene must stay dark: -25 dB is black and -10 dB is white,
+        # whatever the rest of the scene contains.
+        limits = [options['displayMinDb'], options['displayMaxDb']]
+        self.assertEqual(sar.stretch(np.array([-21.0], dtype='float32'), limits)[0], 68)
+        self.assertEqual(sar.stretch(np.array([-25.0], dtype='float32'), limits)[0], 0)
+        self.assertEqual(sar.stretch(np.array([-10.0], dtype='float32'), limits)[0], 255)
+        for bad in ({'polarizations':['VV'], 'displayMinDb':-10},
+                    {'polarizations':['VV'], 'displayMinDb':-10, 'displayMaxDb':-30},
+                    {'polarizations':['VV','VH'], 'displayMinDb':-25, 'displayMaxDb':-10}):
+            with self.assertRaises(sar.SarError): sar.normalize_options(bad, metadata)
+        plain = sar.normalize_options({'polarizations':['VV']}, metadata)
+        self.assertIsNone(plain["displayMinDb"])
+        self.assertIsNone(plain['displayMaxDb'])
+
     def test_failure_cleanup(self):
         product = fixture(self.root)
         destination = self.root/'job'
@@ -127,6 +148,22 @@ class ProductTests(unittest.TestCase):
         self.assertFalse(list(destination.glob('.sar-work-*')))
         self.assertFalse(list(destination.glob('*.tif')))
         self.assertTrue((product/'manifest.safe').exists())
+
+    def test_wrong_gpt_is_named_in_the_failure(self):
+        # A program called "gpt" that is not SNAP (macOS ships /usr/sbin/gpt)
+        # must produce a message that names the engine, not a generic failure.
+        product = fixture(self.root)
+        destination = self.root/'wrong-engine-job'
+        executable = self.root/'fake-gpt'
+        executable.write_text('#!/bin/sh\nexit 2\n')
+        executable.chmod(0o700)
+        with self.assertRaises(sar.SarError) as raised:
+            sar.process(product, destination, executable, {'polarizations':['VV']})
+        self.assertIn('SNAP 14+ installation', str(raised.exception))
+        self.assertIn(str(executable), str(raised.exception))
+        result = json.loads((destination/'result.json').read_text())
+        self.assertEqual(result['state'], 'failed')
+        self.assertFalse(list(destination.glob('.sar-work-*')))
 
     def test_cancellation_terminates_gpt_and_cleans_workspace(self):
         product = fixture(self.root)
@@ -177,6 +214,106 @@ class ProductTests(unittest.TestCase):
 
 
 class RasterTests(unittest.TestCase):
+    def test_preview_reduce_keeps_saturated_point_targets(self):
+        # Downsampling a 20 m product to a bounded preview must not drop a vessel
+        # that saturates the display window: one saturated cell stays white.
+        import rasterio
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'display.tif'
+            data = np.zeros((4, 40, 40), dtype='uint8')
+            data[0, 17, 23] = 255
+            data[1, 17, 23] = 255
+            data[3] = 255
+            with rasterio.open(path, 'w', driver='GTiff', width=40, height=40, count=4, dtype='uint8') as dst:
+                dst.write(data)
+            with rasterio.open(path) as dataset:
+                reduced = sar.preview_reduce(dataset, 10, 10)
+        self.assertEqual(reduced.shape, (4, 10, 10))
+        self.assertEqual(int(reduced[0, 17//4, 23//4]), 255)
+        self.assertEqual(int(reduced[0, 0, 0]), 0)
+        self.assertEqual(int(reduced[3, 0, 0]), 255)
+
+    def test_preview_reduce_multilooks_the_speckle_floor(self):
+        # A per-cell maximum lifts water by the brightest speckle sample in each
+        # cell (6-7 dB over ~64 pixels) and paints the sea light grey, burying
+        # the contrast the display window chose. Sub-saturation brightness must
+        # be averaged; only a cell containing a saturated source pixel keeps
+        # full brightness.
+        import rasterio
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'display.tif'
+            data = np.zeros((4, 8, 4), dtype='uint8')
+            data[0, :4, 1:3] = 180      # 8 of 16 source pixels at 180, rest 0
+            data[3] = 255
+            with rasterio.open(path, 'w', driver='GTiff', width=4, height=8, count=4, dtype='uint8') as dst:
+                dst.write(data)
+            with rasterio.open(path) as dataset:
+                reduced = sar.preview_reduce(dataset, 2, 1)
+        # averaged to 90; a per-cell maximum would show the 180 peak
+        self.assertEqual(reduced.shape, (4, 2, 1))
+        self.assertEqual(int(reduced[0, 0, 0]), 90)
+        self.assertEqual(int(reduced[0, 1, 0]), 0)
+        self.assertEqual(int(reduced[3, 0, 0]), 255)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'display.tif'
+            data = np.zeros((4, 4, 4), dtype='uint8')
+            data[0, :4, :2] = 200       # one cell uniform at 200
+            data[0, :2, 2] = 240        # a bright but unsaturated pair...
+            data[0, 1, 3] = 255         # ...next to one saturated point target
+            data[3] = 255
+            with rasterio.open(path, 'w', driver='GTiff', width=4, height=4, count=4, dtype='uint8') as dst:
+                dst.write(data)
+            with rasterio.open(path) as dataset:
+                reduced = sar.preview_reduce(dataset, 1, 2)
+        self.assertEqual(int(reduced[0, 0, 0]), 200)
+        self.assertEqual(int(reduced[0, 0, 1]), 255)
+
+    def test_preview_reduce_keeps_geographic_alignment(self):
+        # The app stretches the preview across the product bounds, so preview
+        # cell (y, x) must hold exactly source rows [y*rows/height, (y+1)*rows/height)
+        # and columns [x*cols/width, (x+1)*cols/width). Uniform ceil-sized blocks
+        # drift by up to a cell toward the far edge when the ratio is not an
+        # integer, which moves the overlay ~20 km off its true footprint on a
+        # real GRD product and leaves a transparent band at the south/east edge.
+        import rasterio
+        rows, cols, height, width = 26, 41, 8, 10
+        marks = [(0, 0), (25, 40), (12, 20), (3, 5), (25, 0), (0, 40), (7, 17)]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'display.tif'
+            data = np.zeros((4, rows, cols), dtype='uint8')
+            data[3] = 255
+            for r, c in marks:
+                data[0, r, c] = 255
+                data[1, r, c] = 255
+                data[2, r, c] = 255
+            with rasterio.open(path, 'w', driver='GTiff', width=cols, height=rows, count=4, dtype='uint8') as dst:
+                dst.write(data)
+            with rasterio.open(path) as dataset:
+                reduced = sar.preview_reduce(dataset, height, width)
+        self.assertEqual(reduced.shape, (4, height, width))
+        for r, c in marks:
+            y = max(v for v in range(height) if v*rows//height <= r)
+            x = max(v for v in range(width) if v*cols//width <= c)
+            self.assertEqual(int(reduced[0, y, x]), 255,
+                             'source pixel (%d,%d) must land in preview cell (%d,%d)' % (r, c, y, x))
+        # A fully opaque source stays fully opaque: the reduction covers the
+        # whole raster, leaving no transparent band at the preview's edge.
+        self.assertTrue((reduced[3] == 255).all())
+        # Upsampling a small raster keeps every source pixel at its own place.
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'small.tif'
+            data = np.zeros((4, 3, 3), dtype='uint8')
+            data[0, 2, 1] = 255
+            data[3] = 255
+            with rasterio.open(path, 'w', driver='GTiff', width=3, height=3, count=4, dtype='uint8') as dst:
+                dst.write(data)
+            with rasterio.open(path) as dataset:
+                upsampled = sar.preview_reduce(dataset, 6, 6)
+        self.assertEqual(upsampled.shape, (4, 6, 6))
+        self.assertTrue((upsampled[0, 4:6, 2:4] == 255).all())
+        self.assertEqual(int(upsampled[0].sum()), 255 * 4)
+        self.assertTrue((upsampled[3] == 255).all())
+
     def test_db_invalid_pixels(self):
         result = sar.linear_to_db(np.array([1, .1, 10, 0, -1, np.nan, np.inf], dtype='float32'))
         np.testing.assert_allclose(result[:3], [0,-10,10], atol=1e-5)

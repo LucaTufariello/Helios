@@ -57,12 +57,23 @@ void validateModelProvenance(const QJsonObject &o) {
   if (!missing(o["inputSHA256"]))
     check(validSHA256(o["inputSHA256"]), "An observation source hash is invalid.");
   bool present = false;
-  for (const auto key :
-       {"modelSHA256", "modelContractSHA256", "modelBackend", "imageBox", "imagePixelBox"})
+  for (const auto key : {"modelSHA256", "modelContractSHA256", "modelBackend", "imageBox",
+                         "imagePixelBox", "responseSHA256"})
     present = present || !missing(o[key]);
-  // Legacy manual and Core ML observations do not contain ONNX provenance.
+  // Legacy manual and Core ML observations do not contain model provenance.
   if (!present)
     return;
+  if (o["modelBackend"].toString() == "mistral-vision") {
+    // A hosted model has no downloadable artifact to hash: its provenance is the
+    // request contract, the uploaded preview and the retained provider response.
+    check(validSHA256(o["inputSHA256"]) && validSHA256(o["modelContractSHA256"]) &&
+              validSHA256(o["responseSHA256"]) && o["modelName"].isString() &&
+              !o["modelName"].toString().trimmed().isEmpty() &&
+              o["modelName"].toString().size() <= 200 && validImageBox(o["imageBox"], 1) &&
+              validImageBox(o["imagePixelBox"], 2048),
+          "A hosted vision observation's provenance is incomplete or invalid.");
+    return;
+  }
   check(validSHA256(o["modelSHA256"]) && validSHA256(o["modelContractSHA256"]) &&
             QStringList{"onnx-cpu", "onnx-tinyyolov2-voc-cpu"}.contains(
                 o["modelBackend"].toString()) &&

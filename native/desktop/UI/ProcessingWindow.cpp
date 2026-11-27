@@ -68,7 +68,7 @@ ProcessingWindow::ProcessingWindow(const QString &profile, MapWidget &map, QWidg
   setWindowTitle("Helios — Satellite acquisition and processing");
   setAttribute(Qt::WA_QuitOnClose, false);
   resize(900, 940);
-  setMinimumSize(640, 660);
+  setMinimumSize(700, 660);
   auto *layout = new QVBoxLayout(this);
   layout->setContentsMargins(20, 18, 20, 18);
   layout->setSpacing(12);
@@ -81,6 +81,9 @@ ProcessingWindow::ProcessingWindow(const QString &profile, MapWidget &map, QWidg
     field->setRange(low, high);
     field->setDecimals(decimals);
     field->setValue(value);
+    // Fixed minima keep a numeric field readable when the page is narrow.
+    field->setMinimumWidth(96);
+    field->setMinimumHeight(26);
     return field;
   };
   west_ = spin(-180, 180, 6, map.camera().center.longitude - 0.03);
@@ -145,6 +148,16 @@ ProcessingWindow::ProcessingWindow(const QString &profile, MapWidget &map, QWidg
   auto *tabs = new QTabWidget;
   tabs->setObjectName("processingTabs");
   layout->addWidget(tabs, 1);
+  // A tab page holds more rows than a small window can show. Scrolling keeps
+  // every field at its natural height instead of squeezing rows to a few pixels.
+  const auto scrollable = [](QWidget *page) {
+    auto *area = new QScrollArea;
+    area->setWidgetResizable(true);
+    area->setFrameShape(QFrame::NoFrame);
+    area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    area->setWidget(page);
+    return area;
+  };
   auto *optical = new QWidget;
   auto *opticalLayout = new QVBoxLayout(optical);
   auto *form = new QFormLayout;
@@ -241,7 +254,7 @@ ProcessingWindow::ProcessingWindow(const QString &profile, MapWidget &map, QWidg
                    source == "sentinel2" ? "rgb" : mode_->currentData().toString());
     }
   });
-  tabs->addTab(optical, "Optical acquisition");
+  tabs->addTab(scrollable(optical), "Optical acquisition");
   auto sourceChanged = [this, search, choosePrisma, focus, form, dates, prismaPath, load] {
     catalog_.cancel();
     scenes_.clear();
@@ -339,9 +352,13 @@ ProcessingWindow::ProcessingWindow(const QString &profile, MapWidget &map, QWidg
   sarInfo->setWordWrap(true);
   sarLayout->addWidget(sarInfo);
   auto *sarForm = new QFormLayout;
+  sarForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+  sarForm->setRowWrapPolicy(QFormLayout::DontWrapRows);
   sarLayout->addLayout(sarForm);
   radar_ = new QLineEdit;
   radar_->setMaxLength(4096);
+  radar_->setMinimumHeight(26);
+  radar_->setMinimumWidth(280);
   sarForm->addRow("GRD SAFE / ZIP", radar_);
   auto *inputActions = new QHBoxLayout;
   auto *safe = new QPushButton("Open SAFE folder…");
@@ -375,6 +392,26 @@ ProcessingWindow::ProcessingWindow(const QString &profile, MapWidget &map, QWidg
   sarForm->addRow(speckle_);
   spacing_ = spin(5, 100, 1, 20);
   sarForm->addRow("Output spacing (m)", spacing_);
+  // A fixed dB window is how marine work stays readable: an automatic percentile
+  // stretch fills the ramp with whatever the scene contains, so water-dominated
+  // scenes render as mid-grey water and small targets lose contrast.
+  fixedWindow_ = new QCheckBox("Fixed display window (single polarization)");
+  fixedWindow_->setObjectName("sarFixedWindow");
+  sarForm->addRow(fixedWindow_);
+  displayMin_ = spin(-60, 59, 1, -25);
+  displayMax_ = spin(-59, 60, 1, -10);
+  displayMin_->setObjectName("sarDisplayMin");
+  displayMax_->setObjectName("sarDisplayMax");
+  displayMin_->setEnabled(false);
+  displayMax_->setEnabled(false);
+  connect(fixedWindow_, &QCheckBox::toggled, this, [this](bool on) {
+    displayMin_->setEnabled(on);
+    displayMax_->setEnabled(on);
+  });
+  auto *windowRow = new QHBoxLayout;
+  windowRow->addWidget(displayMin_);
+  windowRow->addWidget(displayMax_);
+  sarForm->addRow("Display dB min / max", windowRow);
   auto *inspect = new QPushButton("Inspect GRD metadata");
   startButtons_.append(inspect);
   sarLayout->addWidget(inspect);
@@ -393,22 +430,36 @@ ProcessingWindow::ProcessingWindow(const QString &profile, MapWidget &map, QWidg
       status_->setText("Select at least one polarization.");
       return;
     }
-    startRadar(radar_->text(), {{"polarizations", polarizations},
-                                {"applyOrbit", orbit_->isChecked()},
-                                {"speckle", speckle_->isChecked()},
-                                {"pixelSpacing", spacing_->value()},
-                                {"lowPercentile", 2},
-                                {"highPercentile", 98}});
+    QJsonObject options{{"polarizations", polarizations},
+                        {"applyOrbit", orbit_->isChecked()},
+                        {"speckle", speckle_->isChecked()},
+                        {"pixelSpacing", spacing_->value()},
+                        {"lowPercentile", 2},
+                        {"highPercentile", 98}};
+    if (fixedWindow_->isChecked()) {
+      if (polarizations.size() != 1) {
+        status_->setText(
+            "A fixed display window applies to one polarization; clear VH or the window.");
+        return;
+      }
+      options["displayMinDb"] = displayMin_->value();
+      options["displayMaxDb"] = displayMax_->value();
+    }
+    startRadar(radar_->text(), options);
   });
   sarLayout->addStretch();
-  tabs->addTab(sar, "Raw GRD processing");
+  tabs->addTab(scrollable(sar), "Raw GRD processing");
   auto *engine = new QWidget;
   auto *engineLayout = new QVBoxLayout(engine);
   auto *engineForm = new QFormLayout;
+  engineForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+  engineForm->setRowWrapPolicy(QFormLayout::DontWrapRows);
   engineLayout->addLayout(engineForm);
   auto pathField = [&](const QString &label, const QString &value) {
     auto *field = new QLineEdit(value);
     field->setMaxLength(4096);
+    field->setMinimumHeight(26);
+    field->setMinimumWidth(260);
     auto *row = new QHBoxLayout;
     row->addWidget(field);
     auto *choose = new QPushButton("Choose…");
@@ -424,8 +475,22 @@ ProcessingWindow::ProcessingWindow(const QString &profile, MapWidget &map, QWidg
   python_ = pathField(
       "Raster Python",
       settings_.value("rasterPython", QStandardPaths::findExecutable("python3")).toString());
-  gpt_ = pathField("SNAP GPT",
-                   settings_.value("snapGPT", QStandardPaths::findExecutable("gpt")).toString());
+  // macOS ships /usr/sbin/gpt, its partition-table tool. A path on PATH called
+  // "gpt" is not evidence of ESA SNAP, so a stored or detected partition tool is
+  // never preselected as the SNAP engine.
+  const auto partitionTool = [](const QString &path) {
+    return !path.isEmpty() &&
+           QFileInfo(path).canonicalFilePath() == QStringLiteral("/usr/sbin/gpt");
+  };
+  auto detectedGPT = QStandardPaths::findExecutable("gpt");
+  if (partitionTool(detectedGPT))
+    detectedGPT.clear();
+  auto storedGPT = settings_.value("snapGPT", detectedGPT).toString();
+  if (partitionTool(storedGPT)) {
+    storedGPT.clear();
+    settings_.setValue("snapGPT", QString{});
+  }
+  gpt_ = pathField("SNAP GPT", storedGPT);
   connect(python_, &QLineEdit::textChanged, this,
           [this](const QString &text) { settings_.setValue("rasterPython", text); });
   connect(gpt_, &QLineEdit::textChanged, this,
@@ -470,7 +535,7 @@ ProcessingWindow::ProcessingWindow(const QString &profile, MapWidget &map, QWidg
       QDesktopServices::openUrl(
           QUrl::fromLocalFile(history_->currentItem()->data(Qt::UserRole).toString()));
   });
-  tabs->addTab(engine, "Engine and jobs");
+  tabs->addTab(scrollable(engine), "Engine and jobs");
   details_ = new QPlainTextEdit;
   details_->setMaximumBlockCount(2000);
   details_->setReadOnly(true);

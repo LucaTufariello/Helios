@@ -63,8 +63,9 @@ private:
   QVector<QJsonObject> scenes_;
   QComboBox *source_, *mode_;
   QDoubleSpinBox *west_, *south_, *east_, *north_, *cloud_, *wavelength_, *spacing_;
+  QDoubleSpinBox *displayMin_, *displayMax_;
   QDateEdit *start_, *end_;
-  QCheckBox *clip_, *vv_, *vh_, *orbit_, *speckle_;
+  QCheckBox *clip_, *vv_, *vh_, *orbit_, *speckle_, *fixedWindow_;
   QLineEdit *python_, *gpt_, *prisma_, *radar_;
   QListWidget *acquisitions_, *history_;
   QLabel *sourceInfo_, *status_, *engineStatus_;

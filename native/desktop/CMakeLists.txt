@@ -7,7 +7,7 @@ add_subdirectory(../scene "${CMAKE_BINARY_DIR}/native/scene")
 
 add_library(HeliosDesktopCore STATIC
   Core/Geography.cpp Core/Investigations.cpp Core/Briefing.cpp Core/Missions.cpp Core/Monitoring.cpp Core/ScientificQueue.cpp Core/MonitoringRunner.cpp Core/Dossiers.cpp Core/Products.cpp Core/WorkerJob.cpp Core/OpticalCatalog.cpp Core/Credentials.cpp
-  Core/HttpRequest.cpp Core/RadarCatalog.cpp Core/RadarDownload.cpp Core/JsonFile.cpp Core/Infrastructure.cpp Core/Timeline.cpp Core/Monitors.cpp Core/LibraryStorage.cpp Core/MapTools.cpp Core/Inference.cpp Core/DailyImagery.cpp
+  Core/HttpRequest.cpp Core/RadarCatalog.cpp Core/RadarDownload.cpp Core/JsonFile.cpp Core/Infrastructure.cpp Core/Timeline.cpp Core/Monitors.cpp Core/LibraryStorage.cpp Core/MapTools.cpp Core/Inference.cpp Core/Mistral.cpp Core/DailyImagery.cpp
   Core/DomainFeeds.cpp Core/DomainParsers.cpp Core/DomainProto.cpp Core/DomainSocket.cpp Core/DomainNetwork.cpp Core/DomainHistory.cpp)
 target_include_directories(HeliosDesktopCore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(HeliosDesktopCore PUBLIC HeliosSpatial Qt6::Core Qt6::Gui Qt6::Network Qt6::Concurrent)
@@ -30,7 +30,7 @@ endif()
 
 qt_add_executable(Helios MACOSX_BUNDLE
   main.cpp Graphics/TileCache.cpp Graphics/MapWidget.cpp UI/WorkspaceStyle.cpp UI/WorkspacePanel.cpp
-  UI/InvestigationWorkbench.cpp UI/SiteMonitoringPanel.cpp UI/MonitoringInboxPanel.cpp UI/DossierPanel.cpp UI/MainWindow.cpp UI/MissionWindow.cpp UI/MissionEditor.cpp UI/SatelliteWindow.cpp UI/ProcessingWindow.cpp UI/RadarPanel.cpp UI/ReviewWindow.cpp UI/TimelinePanel.cpp UI/MonitorPanel.cpp UI/MapToolsWindow.cpp UI/InferenceWindow.cpp UI/DomainWindow.cpp UI/CameraViewer.cpp Validation.cpp)
+  UI/InvestigationWorkbench.cpp UI/SiteMonitoringPanel.cpp UI/MonitoringInboxPanel.cpp UI/DossierPanel.cpp UI/MainWindow.cpp UI/MissionWindow.cpp UI/MissionEditor.cpp UI/SatelliteWindow.cpp UI/ProcessingWindow.cpp UI/RadarPanel.cpp UI/ReviewWindow.cpp UI/TimelinePanel.cpp UI/MonitorPanel.cpp UI/MapToolsWindow.cpp UI/InferenceWindow.cpp UI/MistralWindow.cpp UI/DomainWindow.cpp UI/CameraViewer.cpp Validation.cpp)
 target_link_libraries(Helios PRIVATE HeliosDesktopCore HeliosScene Qt6::GuiPrivate
   Qt6::Widgets Qt6::Network Qt6::Concurrent Qt6::Test)
 add_dependencies(Helios HeliosWorkerHost)
@@ -149,6 +149,16 @@ if(BUILD_TESTING)
   add_dependencies(HeliosInferenceUiTests HeliosWorkerHost)
   add_test(NAME desktop-inference-ui COMMAND HeliosInferenceUiTests)
   set_tests_properties(desktop-inference-ui PROPERTIES TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+  qt_add_executable(HeliosMistralTests Tests/MistralTests.cpp)
+  target_link_libraries(HeliosMistralTests PRIVATE HeliosDesktopCore Qt6::Test)
+  set_target_properties(HeliosMistralTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  add_test(NAME desktop-mistral COMMAND HeliosMistralTests)
+  set_tests_properties(desktop-mistral PROPERTIES TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+  qt_add_executable(HeliosMistralUiTests Tests/MistralUiTests.cpp UI/MistralWindow.cpp UI/WorkspaceStyle.cpp)
+  target_link_libraries(HeliosMistralUiTests PRIVATE HeliosDesktopCore Qt6::Widgets Qt6::Concurrent Qt6::Test)
+  set_target_properties(HeliosMistralUiTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  add_test(NAME desktop-mistral-ui COMMAND HeliosMistralUiTests)
+  set_tests_properties(desktop-mistral-ui PROPERTIES TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
   qt_add_executable(HeliosDailyImageryTests Tests/DailyImageryTests.cpp)
   target_link_libraries(HeliosDailyImageryTests PRIVATE HeliosDesktopCore Qt6::Test)
   add_test(NAME desktop-daily-imagery COMMAND HeliosDailyImageryTests)
@@ -214,14 +224,30 @@ install(TARGETS Helios BUNDLE DESTINATION . COMPONENT Helios RUNTIME DESTINATION
 set(helios_workers_source "${PROJECT_SOURCE_DIR}/native/workers")
 set(helios_worker_files SAR/sentinel1.py SAR/change_review.py SAR/registration.py SAR/requirements-monitoring.txt SAR/requirements.txt
   Optical/sentinel2.py Optical/optical_sources.py)
+# Stage every worker as an ordinary build step. A configure-time copy left the
+# bundle running the previous worker after a script edit.
+set(helios_worker_staged)
 foreach(helios_worker IN LISTS helios_worker_files)
-  configure_file("${helios_workers_source}/${helios_worker}"
-    "${CMAKE_BINARY_DIR}/share/helios/workers/${helios_worker}" COPYONLY)
+  set(helios_worker_target "${CMAKE_BINARY_DIR}/share/helios/workers/${helios_worker}")
+  add_custom_command(OUTPUT "${helios_worker_target}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/share/helios/workers/SAR"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/share/helios/workers/Optical"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${helios_workers_source}/${helios_worker}" "${helios_worker_target}"
+    DEPENDS "${helios_workers_source}/${helios_worker}"
+    COMMENT "Staging worker ${helios_worker}")
+  list(APPEND helios_worker_staged "${helios_worker_target}")
 endforeach()
 foreach(helios_inference_file infer.py requirements.txt tinyyolov2-voc.contract.json)
-  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/Inference/${helios_inference_file}"
-    "${CMAKE_BINARY_DIR}/share/helios/workers/Inference/${helios_inference_file}" COPYONLY)
+  set(helios_inference_target "${CMAKE_BINARY_DIR}/share/helios/workers/Inference/${helios_inference_file}")
+  add_custom_command(OUTPUT "${helios_inference_target}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/share/helios/workers/Inference"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/Inference/${helios_inference_file}" "${helios_inference_target}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Inference/${helios_inference_file}"
+    COMMENT "Staging worker Inference/${helios_inference_file}")
+  list(APPEND helios_worker_staged "${helios_inference_target}")
 endforeach()
+add_custom_target(HeliosWorkerStage DEPENDS ${helios_worker_staged})
+add_dependencies(Helios HeliosWorkerStage)
 set(helios_domain_resources "${PROJECT_SOURCE_DIR}/native/resources")
 foreach(helios_domain_file transit-feeds.json)
   configure_file("${helios_domain_resources}/${helios_domain_file}"
@@ -233,6 +259,9 @@ foreach(helios_domain_directory datacenters dams telegeography_submarine_cables)
 endforeach()
 if(APPLE)
   # Plain test executables use the same ../Resources contract as bundle binaries.
+  # On a fresh tree the workers are staged by the build, not by configure, so this
+  # copy is repeated by HeliosWorkerBundle once the scripts exist.
+  file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/share/helios/workers")
   file(COPY "${CMAKE_BINARY_DIR}/share/helios/workers" "${CMAKE_BINARY_DIR}/share/helios/sources"
     DESTINATION "${CMAKE_BINARY_DIR}/Resources" PATTERN "__pycache__" EXCLUDE PATTERN "*.pyc" EXCLUDE)
   add_custom_command(TARGET Helios POST_BUILD COMMAND ${CMAKE_COMMAND}
@@ -241,6 +270,19 @@ if(APPLE)
     -P "${CMAKE_CURRENT_SOURCE_DIR}/StageWorkers.cmake"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/share/helios/sources" "$<TARGET_BUNDLE_DIR:Helios>/Contents/Resources/sources"
     COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:HeliosWorkerHost>" "$<TARGET_BUNDLE_DIR:Helios>/Contents/MacOS/HeliosWorkerHost")
+  # A worker-script edit does not relink the application, so the POST_BUILD copy
+  # above would leave the bundle running the previous worker. Stage the bundle on
+  # every build instead.
+  add_custom_target(HeliosWorkerBundle ALL
+    COMMAND ${CMAKE_COMMAND}
+      "-DHELIOS_WORKER_STAGE=${CMAKE_BINARY_DIR}/share/helios"
+      "-DHELIOS_RESOURCE_ROOT=$<TARGET_BUNDLE_DIR:Helios>/Contents/Resources"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/StageWorkers.cmake"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/share/helios/workers"
+      "${CMAKE_BINARY_DIR}/Resources/workers"
+    DEPENDS ${helios_worker_staged}
+    COMMENT "Staging workers into the application bundle")
+  add_dependencies(HeliosWorkerBundle Helios)
   install(DIRECTORY "${CMAKE_BINARY_DIR}/share/helios/workers" "${CMAKE_BINARY_DIR}/share/helios/sources" DESTINATION Helios.app/Contents/Resources COMPONENT Helios
     PATTERN "__pycache__" EXCLUDE PATTERN "*.pyc" EXCLUDE)
 else()

@@ -25,6 +25,7 @@ Free access does not imply unrestricted redistribution or commercial use.
 | NASA FIRMS | Satellite thermal detections | NASA/FIRMS citation, provider MAP_KEY; detections are not confirmed fire perimeters. |
 | TfL / Fintraffic | Public traffic-camera catalog/media | Operator terms/credits; stills and clips may be delayed, with missing capture timestamps. |
 | Public GTFS-realtime operators | Vehicle positions | Per-operator attribution and license are retained in the canonical JSON registry. |
+| Mistral API (optional hosted vision) | One analyst-requested preview and question | Upload happens only on an explicit action; provider terms govern retention and use. No model artifact is bundled, so provenance is the request, preview and response hashes. |
 
 ## Canonical bundled resources
 

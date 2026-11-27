@@ -8,6 +8,11 @@ observation review records a later analyst decision and rationale separately.
 Nothing downloads a model automatically. No aerial detector accuracy,
 construction progress, damage or calibrated probability is claimed.
 
+Local assistance never sends imagery off the computer. [Cloud vision
+analysis](MISTRAL-VISION.md) is the hosted alternative: it uploads one preview to
+a Mistral vision model on request and records the same unreviewed observations
+under a separate `mistral-vision` provenance.
+
 The source is a bounded PNG display preview, not a scientific raster. A preview
 does not add detail to a sensor's original pixels. Results retain the source,
 original model, effective runtime graph and contract SHA256 hashes, dimensions,

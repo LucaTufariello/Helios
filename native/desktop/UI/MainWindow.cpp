@@ -6,6 +6,7 @@
 #include "InferenceWindow.h"
 #include "InvestigationWorkbench.h"
 #include "MapToolsWindow.h"
+#include "MistralWindow.h"
 #include "MonitorPanel.h"
 #include "MonitoringInboxPanel.h"
 #include "SiteMonitoringPanel.h"
@@ -91,8 +92,10 @@ MainWindow::MainWindow(const QString &profile, bool networking, QWidget *parent)
   review_ = new ReviewWindow(profile, *map_, missions_, *satellite_, *processing_, this);
   domain_ = new DomainWindow(profile, this, networking, true);
   inference_ = new InferenceWindow(profile, this);
+  mistral_ = new MistralWindow(profile, networking, this);
   domain_->setAttribute(Qt::WA_QuitOnClose, false);
   inference_->setAttribute(Qt::WA_QuitOnClose, false);
+  mistral_->setAttribute(Qt::WA_QuitOnClose, false);
   tools_ = new MapToolsWindow(profile, *map_, *domain_, missions_, networking, this);
   connect(domain_, &DomainWindow::feedsChanged, this, [this](const QVector<DomainRecord> &records) {
     QVector<MapMarker> markers;
@@ -271,61 +274,33 @@ MainWindow::MainWindow(const QString &profile, bool networking, QWidget *parent)
       QMessageBox::warning(this, "Save source evidence", e.what());
     }
   });
-  connect(
-      inference_, &InferenceWindow::proposalAccepted, this,
-      [this](const QString &missionID, const QJsonObject &proposal) {
-        const auto id = proposal["id"].toString();
-        if (!inferenceSource_ || missionID != inferenceMission_ ||
-            proposal["evidenceID"] != inferenceEvidence_) {
-          inference_->resolveProposal(id, false, "The analyzed evidence is no longer selected.");
-          return;
-        }
-        const auto source = *inferenceSource_;
-        auto *watcher = new QFutureWatcher<QString>(this);
-        connect(watcher, &QFutureWatcher<QString>::finished, this,
-                [this, watcher, missionID, proposal, id, source] {
-                  auto error = watcher->result();
-                  watcher->deleteLater();
-                  bool linked = false;
-                  if (missions_.selectedID() == missionID)
-                    for (const auto value : missions_.selected()["items"].toArray()) {
-                      const auto e = value.toObject();
-                      if (e["id"] == proposal["evidenceID"] && e["kind"] == source.kind &&
-                          e["referenceID"].toString().compare(source.jobID, Qt::CaseInsensitive) ==
-                              0)
-                        linked = true;
-                    }
-                  if (!linked)
-                    error = "The source evidence link changed while validation was running.";
-                  if (error.isEmpty())
-                    try {
-                      missions_.addObservationProposal(missionID, proposal);
-                    } catch (const std::exception &e) {
-                      error = QString::fromUtf8(e.what());
-                    }
-                  inference_->resolveProposal(id, error.isEmpty(), error);
-                });
-        watcher->setFuture(QtConcurrent::run([source, proposal] {
-          try {
-            const auto products = readProducts(source.manifest, false);
-            bool found = false;
-            for (const auto &current : products)
-              if (current.id == source.id && current.manifestHash == source.manifestHash &&
-                  current.preview == source.preview)
-                found = true;
-            if (!found)
-              return QString("The source product changed. Reopen the evidence and analyze again.");
-            const auto bytes = JsonFile::read(source.preview, 32 * 1024 * 1024);
-            if (QString::fromLatin1(
-                    QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()) !=
-                proposal["inputSHA256"].toString())
-              return QString("The source preview changed after analysis. No proposal was added.");
-            return QString{};
-          } catch (const std::exception &e) {
-            return QString::fromUtf8(e.what());
-          }
-        }));
-      });
+  connect(inference_, &InferenceWindow::proposalAccepted, this,
+          [this](const QString &missionID, const QJsonObject &proposal) {
+            const auto id = proposal["id"].toString();
+            const auto source = inferenceSource_;
+            if (!source) {
+              inference_->resolveProposal(id, false,
+                                          "The analyzed evidence is no longer selected.");
+              return;
+            }
+            saveProposal(*source, inferenceMission_, inferenceEvidence_, missionID, proposal,
+                         [this, id](bool saved, const QString &error) {
+                           inference_->resolveProposal(id, saved, error);
+                         });
+          });
+  connect(mistral_, &MistralWindow::proposalAccepted, this,
+          [this](const QString &missionID, const QJsonObject &proposal) {
+            const auto id = proposal["id"].toString();
+            const auto source = mistralSource_;
+            if (!source) {
+              mistral_->resolveProposal(id, false, "The analyzed evidence is no longer selected.");
+              return;
+            }
+            saveProposal(*source, mistralMission_, mistralEvidence_, missionID, proposal,
+                         [this, id](bool saved, const QString &error) {
+                           mistral_->resolveProposal(id, saved, error);
+                         });
+          });
   monitors_ = new MonitorRunner(missions_, [this] { return satellite_->library(); }, this);
   monitors_->setNetworking(networking);
   auto *timeline = new TimelinePanel(missions_, *satellite_, *map_);
@@ -692,6 +667,8 @@ MainWindow::MainWindow(const QString &profile, bool networking, QWidget *parent)
   connect(toolsAction, &QAction::triggered, this, &MainWindow::showMapTools);
   auto *inferenceAction = new QAction("Local image assistance…", this);
   connect(inferenceAction, &QAction::triggered, this, &MainWindow::showInference);
+  auto *mistralAction = new QAction("Cloud vision analysis…", this);
+  connect(mistralAction, &QAction::triggered, this, &MainWindow::showMistral);
   auto addPanel = [this](const QString &id, const QString &title, Symbol icon, QWidget *content,
                          QSize size, bool right) {
     auto *panel = new WorkspacePanel(id, title, icon, content, workspace_, size, right);
@@ -844,6 +821,7 @@ MainWindow::MainWindow(const QString &profile, bool networking, QWidget *parent)
   view->addAction(sourcesAction);
   view->addAction(toolsAction);
   view->addAction(inferenceAction);
+  view->addAction(mistralAction);
   auto *basemap = view->addMenu("Basemap");
   auto *group = new QActionGroup(this);
   for (const auto &label : QStringList{"Esri satellite", "OpenStreetMap"}) {
@@ -1010,42 +988,123 @@ MainWindow::MainWindow(const QString &profile, bool networking, QWidget *parent)
   }
   monitors_->start();
 }
-void MainWindow::showInference() {
+MainWindow::EvidenceChoice MainWindow::pickOpticalEvidence(std::optional<ProductLayer> &source,
+                                                           QString &evidence, QString &mission,
+                                                           const QString &title) {
   QVector<QPair<ProductLayer, QString>> choices;
   QStringList labels;
   if (!missions_.filename().isEmpty())
     for (const auto value : missions_.selected()["items"].toArray()) {
-      const auto evidence = value.toObject();
-      if (evidence["kind"] != "optical")
+      const auto item = value.toObject();
+      if (item["kind"] != "optical")
         continue;
       for (const auto &product : satellite_->library())
         if (product.kind == "optical" &&
-            product.jobID.compare(evidence["referenceID"].toString(), Qt::CaseInsensitive) == 0) {
-          choices.append({product, evidence["id"].toString()});
-          labels.append(product.label + " · " + evidence["id"].toString().left(8));
+            product.jobID.compare(item["referenceID"].toString(), Qt::CaseInsensitive) == 0) {
+          choices.append({product, item["id"].toString()});
+          labels.append(product.label + " · " + item["id"].toString().left(8));
         }
     }
-  if (choices.isEmpty()) {
+  // Whether "no evidence yet" is a warning or just a state is the caller's
+  // decision: cloud vision still needs the window open to store an API key.
+  if (choices.isEmpty())
+    return EvidenceChoice::Unavailable;
+  bool ok = true;
+  const auto label =
+      choices.size() == 1
+          ? labels.first()
+          : QInputDialog::getItem(this, title, "Linked optical evidence", labels, 0, false, &ok);
+  if (!ok)
+    return EvidenceChoice::Cancelled;
+  const auto index = labels.indexOf(label);
+  if (index < 0)
+    return EvidenceChoice::Cancelled;
+  source = choices[index].first;
+  evidence = choices[index].second;
+  mission = missions_.selectedID();
+  return EvidenceChoice::Selected;
+}
+void MainWindow::saveProposal(const ProductLayer &source, const QString &windowMission,
+                              const QString &windowEvidence, const QString &missionID,
+                              const QJsonObject &proposal,
+                              const std::function<void(bool, const QString &)> &done) {
+  if (windowMission != missionID || windowEvidence != proposal["evidenceID"].toString()) {
+    done(false, "The analyzed evidence is no longer selected.");
+    return;
+  }
+  auto *watcher = new QFutureWatcher<QString>(this);
+  connect(watcher, &QFutureWatcher<QString>::finished, this,
+          [this, watcher, missionID, proposal, source, done] {
+            auto error = watcher->result();
+            watcher->deleteLater();
+            bool linked = false;
+            if (missions_.selectedID() == missionID)
+              for (const auto value : missions_.selected()["items"].toArray()) {
+                const auto e = value.toObject();
+                if (e["id"] == proposal["evidenceID"] && e["kind"] == source.kind &&
+                    e["referenceID"].toString().compare(source.jobID, Qt::CaseInsensitive) == 0)
+                  linked = true;
+              }
+            if (!linked)
+              error = "The source evidence link changed while validation was running.";
+            if (error.isEmpty())
+              try {
+                missions_.addObservationProposal(missionID, proposal);
+              } catch (const std::exception &e) {
+                error = QString::fromUtf8(e.what());
+              }
+            done(error.isEmpty(), error);
+          });
+  watcher->setFuture(QtConcurrent::run([source, proposal] {
+    try {
+      const auto products = readProducts(source.manifest, false);
+      bool found = false;
+      for (const auto &current : products)
+        if (current.id == source.id && current.manifestHash == source.manifestHash &&
+            current.preview == source.preview)
+          found = true;
+      if (!found)
+        return QString("The source product changed. Reopen the evidence and analyze again.");
+      const auto bytes = JsonFile::read(source.preview, 32 * 1024 * 1024);
+      if (QString::fromLatin1(
+              QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()) !=
+          proposal["inputSHA256"].toString())
+        return QString("The source preview changed after analysis. No proposal was added.");
+      return QString{};
+    } catch (const std::exception &e) {
+      return QString::fromUtf8(e.what());
+    }
+  }));
+}
+void MainWindow::showInference() {
+  const auto choice = pickOpticalEvidence(inferenceSource_, inferenceEvidence_, inferenceMission_,
+                                          "Local image assistance");
+  if (choice == EvidenceChoice::Unavailable) {
     QMessageBox::information(this, "Local image assistance",
                              "Save a mission and link an imported optical product to it first.");
     return;
   }
-  bool ok = true;
-  const auto label = choices.size() == 1
-                         ? labels.first()
-                         : QInputDialog::getItem(this, "Local image assistance",
-                                                 "Linked optical evidence", labels, 0, false, &ok);
-  if (!ok)
+  if (choice == EvidenceChoice::Cancelled)
     return;
-  const auto index = labels.indexOf(label);
-  if (index < 0)
-    return;
-  inferenceSource_ = choices[index].first;
-  inferenceEvidence_ = choices[index].second;
-  inferenceMission_ = missions_.selectedID();
   inference_->setEvidence(*inferenceSource_, inferenceEvidence_, inferenceMission_);
   inference_->show();
   inference_->raise();
+}
+void MainWindow::showMistral() {
+  // The window opens without linked evidence so an API key can be saved and the
+  // analysis controls stay disabled until evidence is linked.
+  const auto choice = pickOpticalEvidence(mistralSource_, mistralEvidence_, mistralMission_,
+                                          "Cloud vision analysis");
+  if (choice == EvidenceChoice::Cancelled)
+    return;
+  if (choice == EvidenceChoice::Selected) {
+    mistral_->setEvidence(*mistralSource_, mistralEvidence_, mistralMission_);
+  } else {
+    mistralSource_.reset();
+    mistral_->invalidateEvidence();
+  }
+  mistral_->show();
+  mistral_->raise();
 }
 void MainWindow::showMission() {
   mission_->show();
@@ -1086,13 +1145,18 @@ void MainWindow::synchronizeMission() {
   QVector<Bounds> areas;
   QVector<Coordinate> points;
   const auto p = missions_.selected(), b = p["brief"].toObject();
-  bool linked = false;
-  if (p["id"] == inferenceMission_)
+  const auto linkedEvidence = [&p](const QString &mission, const QString &evidence) {
+    if (p["id"] != mission)
+      return false;
     for (const auto item : p["items"].toArray())
-      if (item.toObject()["id"] == inferenceEvidence_)
-        linked = true;
-  if (!linked)
+      if (item.toObject()["id"] == evidence)
+        return true;
+    return false;
+  };
+  if (!linkedEvidence(inferenceMission_, inferenceEvidence_))
     inference_->invalidateEvidence();
+  if (!linkedEvidence(mistralMission_, mistralEvidence_))
+    mistral_->invalidateEvidence();
   for (const auto v : b["areas"].toArray())
     if (auto region = Bounds::read(v.toObject()["region"]))
       areas.append(*region);
@@ -1234,7 +1298,7 @@ MainWindow::~MainWindow() {
 void MainWindow::closeEvent(QCloseEvent *event) {
   const auto *timeline = mission_->findChild<TimelinePanel *>();
   if (satellite_->busy() || processing_->busy() || review_->busy() || inference_->busy() ||
-      (timeline && timeline->busy())) {
+      mistral_->busy() || (timeline && timeline->busy())) {
     QMessageBox::information(this, "Background work",
                              "Wait for acquisition, processing or export to finish, or cancel the "
                              "active work before quitting.");
@@ -1270,6 +1334,7 @@ void MainWindow::closeEvent(QCloseEvent *event) {
   domain_->network().cancel();
   domain_->hide();
   inference_->hide();
+  mistral_->hide();
   satellite_->hide();
   mission_->hide();
   processing_->hide();
