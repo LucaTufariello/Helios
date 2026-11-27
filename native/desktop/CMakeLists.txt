@@ -165,6 +165,9 @@ if(BUILD_TESTING)
   set_tests_properties(desktop-daily-imagery PROPERTIES TIMEOUT 60)
   qt_add_executable(HeliosDomainTests Tests/DomainTests.cpp)
   target_link_libraries(HeliosDomainTests PRIVATE HeliosDesktopCore Qt6::Test)
+  # Run beside the staged sources tree so domainResourcePath() resolves for the
+  # bundled reference tables, exactly like the application bundle.
+  set_target_properties(HeliosDomainTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
   target_compile_definitions(HeliosDomainTests PRIVATE
     HELIOS_DOMAIN_SOURCE_DIR="${PROJECT_SOURCE_DIR}/native/resources"
     HELIOS_DOMAIN_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/native/desktop/Tests/Fixtures")
@@ -249,7 +252,7 @@ endforeach()
 add_custom_target(HeliosWorkerStage DEPENDS ${helios_worker_staged})
 add_dependencies(Helios HeliosWorkerStage)
 set(helios_domain_resources "${PROJECT_SOURCE_DIR}/native/resources")
-foreach(helios_domain_file transit-feeds.json)
+foreach(helios_domain_file transit-feeds.json mmsi-mids.json)
   configure_file("${helios_domain_resources}/${helios_domain_file}"
     "${CMAKE_BINARY_DIR}/share/helios/sources/${helios_domain_file}" COPYONLY)
 endforeach()

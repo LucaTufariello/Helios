@@ -621,13 +621,20 @@ MapWidget::CpuMesh MapWidget::markerMesh(const MarkerLayer &layer) const {
   mesh.origin = camera_.center.ecef();
   mesh.tint = {float(layer.color.redF()), float(layer.color.greenF()), float(layer.color.blueF()),
                float(layer.color.alphaF())};
-  mesh.positions.reserve(layer.markers.size() * 8);
-  mesh.vertices.reserve(layer.markers.size() * 8 * 7);
+  mesh.positions.reserve(layer.markers.size() * 16);
+  mesh.vertices.reserve(layer.markers.size() * 16 * 7);
   const auto h = targetHeight();
   const auto basis = camera_.basis(h);
   const auto projection = viewProjection(camera_, h, double(width()) / std::max(1, height()));
   const double size = std::clamp(camera_.range / std::max(1, height()) * 0.45, 1.0, 40000.0);
   const auto right = scale(basis.right, size), up = scale(basis.up, size);
+  // A vessel hull stays legible at every zoom: its on-screen length is kept
+  // near fourteen pixels instead of shrinking to the dot's sub-pixel square.
+  const double hull = std::clamp(camera_.range / std::max(1, height()) * 8.0, 10.0, 400000.0);
+  // MarineTraffic-style silhouette: pointed bow at +1, transom stern at -1, in
+  // unit bow/starboard coordinates.
+  static const std::array<std::pair<double, double>, 7> shape{
+      {{0, 1}, {0.25, 0.55}, {0.25, -0.7}, {0.14, -1}, {-0.14, -1}, {-0.25, -0.7}, {-0.25, 0.55}}};
   for (const auto &marker : layer.markers) {
     const double elevation =
         marker.altitude
@@ -636,6 +643,29 @@ MapWidget::CpuMesh MapWidget::markerMesh(const MarkerLayer &layer) const {
     const auto p = marker.coordinate.ecef(elevation);
     if (!projectPoint(p, basis, projection, width(), height()))
       continue;
+    if (marker.heading && *marker.heading >= 0 && *marker.heading < 360) {
+      // The hull lies in the local tangent plane with its bow along the
+      // reported true bearing, so the icon rotates with the map, not the camera.
+      const double lat = marker.coordinate.latitude * std::numbers::pi / 180,
+                   lon = marker.coordinate.longitude * std::numbers::pi / 180,
+                   radians = *marker.heading * std::numbers::pi / 180;
+      const GEVector3 east{-std::sin(lon), std::cos(lon), 0},
+          north{-std::sin(lat) * std::cos(lon), -std::sin(lat) * std::sin(lon), std::cos(lat)};
+      const auto bow = add(scale(north, std::cos(radians)), scale(east, std::sin(radians)));
+      const auto starboard =
+          subtract(scale(east, std::cos(radians)), scale(north, std::sin(radians)));
+      std::array<GEVector3, 7> hullCorners{};
+      for (qsizetype i = 0; i < qsizetype(shape.size()); ++i)
+        hullCorners[i] = add(
+            p, add(scale(starboard, shape[i].first * hull), scale(bow, shape[i].second * hull)));
+      for (int edge = 0; edge < int(shape.size()); ++edge)
+        for (const int i : {edge, (edge + 1) % int(shape.size())}) {
+          mesh.positions.append(hullCorners[i]);
+          const auto v = scale(subtract(hullCorners[i], mesh.origin), 1 / 6378137.0);
+          mesh.vertices.append({float(v.x), float(v.y), float(v.z), 0, 0, 0, 0});
+        }
+      continue;
+    }
     const std::array<GEVector3, 4> corners{add(add(p, right), up), add(subtract(p, right), up),
                                            subtract(subtract(p, right), up),
                                            subtract(add(p, right), up)};

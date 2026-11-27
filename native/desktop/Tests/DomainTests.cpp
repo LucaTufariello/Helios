@@ -4,6 +4,7 @@
 #include "Core/DomainProto.h"
 #include "Core/DomainSocket.h"
 #include "Core/Missions.h"
+#include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -258,6 +259,38 @@ private slots:
     QVERIFY(record->observedAt.isValid());
     QCOMPARE(record->details["Speed"].toString(), "0 kn");
     QVERIFY(!record->details.contains("Course"));
+    QVERIFY(!record->course);
+    // MMSI 123 is not a registration prefix, so no flag is derived for it.
+    QVERIFY(!record->details.contains("Flag"));
+    // A reported course over ground orients the vessel marker.
+    row["MetaData"] = QJsonObject{{"MMSI", 368207620},
+                                  {"ShipName", "Generated AIS fixture"},
+                                  {"time_utc", "2026-10-15 10:00:00.000000000 +0000 UTC"}};
+    row["Message"] = QJsonObject{
+        {"PositionReport",
+         QJsonObject{{"Latitude", 12}, {"Longitude", 34}, {"Sog", 11.2}, {"Cog", 187.5}}}};
+    record = DomainParsers::ais(json(row));
+    QVERIFY(record);
+    QVERIFY(record->course);
+    QCOMPARE(*record->course, 187.5);
+    QCOMPARE(record->details["Course"].toString(), QString("187.5°"));
+    QCOMPARE(record->details["Flag"].toString(),
+             QString("United States of America (MMSI prefix 368)"));
+    // Without a course, a valid true heading still orients the marker.
+    row["Message"] = QJsonObject{
+        {"PositionReport", QJsonObject{{"Latitude", 12}, {"Longitude", 34}, {"TrueHeading", 270}}}};
+    record = DomainParsers::ais(json(row));
+    QVERIFY(record);
+    QVERIFY(record->course);
+    QCOMPARE(*record->course, 270.0);
+    QVERIFY(record->details["Course"].toString().contains("heading"));
+    // An unavailable heading (AIS 511) leaves the direction unknown.
+    row["Message"] = QJsonObject{
+        {"PositionReport", QJsonObject{{"Latitude", 12}, {"Longitude", 34}, {"Heading", 511}}}};
+    record = DomainParsers::ais(json(row));
+    QVERIFY(record);
+    QVERIFY(!record->course);
+    QVERIFY(!record->details.contains("Course"));
     QString error;
     QVERIFY(!DomainParsers::ais("{\"error\":\"SECRET_RESPONSE\"}", &error));
     QVERIFY(!error.contains("SECRET_RESPONSE"));
@@ -278,6 +311,26 @@ private slots:
     auto client = DomainSocket::clientFrame(1, "{}");
     QVERIFY(quint8(client[1]) & 128);
     QCOMPARE(client.size(), 8);
+    // Service rejections are detected in every documented field shape and the
+    // service's own text is never echoed into a Helios message.
+    QVERIFY(!DomainParsers::ais("{\"ErrorMessage\":\"SECRET_RESPONSE\",\"ErrorType\":\"APIKey\"}",
+                                &error));
+    QVERIFY(!error.contains("SECRET_RESPONSE"));
+    QVERIFY(error.contains("rejected the subscription"));
+    QVERIFY(!DomainParsers::aisParticulars("{\"errorMessage\":\"SECRET_RESPONSE\"}"));
+    QVERIFY(DomainParsers::aisRejected("{\"ErrorType\":\"APIKey\"}"));
+    QVERIFY(!DomainParsers::aisRejected("{\"MessageType\":\"PositionReport\"}"));
+    // The live subscription asks for positions from class A and class B
+    // transponders and for the static voyage data behind vessel particulars.
+    const auto subscription = DomainSocket::subscriptionMessage("FIXTURE_KEY");
+    QCOMPARE(subscription["APIKey"].toString(), QString("FIXTURE_KEY"));
+    const auto filter = subscription["FilterMessageTypes"].toArray();
+    QCOMPARE(filter.size(), 4);
+    QVERIFY(filter.contains("PositionReport"));
+    QVERIFY(filter.contains("StandardClassBPositionReport"));
+    QVERIFY(filter.contains("ExtendedClassBPositionReport"));
+    QVERIFY(filter.contains("ShipStaticData"));
+    QCOMPARE(subscription["BoundingBoxes"].toArray().size(), 1);
   }
   void nativeStateRetainsSuppliedAnnotationsAndCancellation() {
     DomainNetwork network;
@@ -360,7 +413,33 @@ private slots:
     r.observedAt = now;
     history.ingest({r}, now);
     QCOMPARE(history.fixes(r.id).size(), 2);
+    // A reported course is retained per fix, so playback orients the marker
+    // with the retained bearing instead of the latest metadata.
+    r.feed = "vessels";
+    r.id = "ais:fixture";
+    r.course = 45;
+    r.coordinate = {2, 2};
+    r.observedAt = now.addSecs(-30);
+    history.ingest({r}, now);
+    r.course = 200;
+    r.coordinate = {3, 3};
+    r.observedAt = now;
+    history.ingest({r}, now);
+    auto vessel = history.delayed(r, now.addSecs(-15));
+    QVERIFY(vessel);
+    QVERIFY(vessel->course);
+    QCOMPARE(*vessel->course, 45.0);
     auto prior = history.delayed(r, now.addSecs(-30));
+    QVERIFY(prior);
+    QVERIFY(prior->course);
+    QCOMPARE(*prior->course, 45.0);
+    prior = history.delayed(r, now);
+    QVERIFY(prior);
+    QVERIFY(prior->course);
+    QCOMPARE(*prior->course, 200.0);
+    r.id = "flight:fixture";
+    r.feed = "military";
+    prior = history.delayed(r, now.addSecs(-30));
     QVERIFY(prior);
     QCOMPARE(prior->coordinate.latitude, 0.0);
     QCOMPARE(prior->observedAt, now.addSecs(-60));
@@ -377,7 +456,17 @@ private slots:
       history.ingest({r}, now);
     }
     QCOMPARE(history.fixes(r.id).size(), 240);
-    history.ingest({}, now.addSecs(3601));
+    // Retention spans seven days, not one hour, so a past track accumulates
+    // across sessions instead of ending with the app session.
+    r.id = "week-old";
+    r.feed = "vessels";
+    r.observedAt = now.addSecs(-6 * 24 * 3600);
+    history.ingest({r}, now);
+    QCOMPARE(history.fixes(r.id).size(), 1);
+    r.observedAt = now.addSecs(-8 * 24 * 3600);
+    history.ingest({r}, now);
+    QCOMPARE(history.fixes(r.id).size(), 1);
+    history.ingest({}, now.addSecs(7 * 24 * 3600 + 1));
     QCOMPARE(history.count(), 0);
     QVector<DomainRecord> many;
     for (int i = 0; i < 5001; ++i) {
@@ -387,6 +476,97 @@ private slots:
     }
     history.ingest(many, now);
     QCOMPARE(history.count(), 5000);
+  }
+  void retainedHistoryPersistsAcrossSessions() {
+    // The persisted window is measured against the real clock, so the fixture
+    // lives relative to now instead of a fixed calendar date.
+    const auto now = QDateTime::currentDateTimeUtc();
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = QDir(directory.path()).filePath("DomainHistory/tracks.json");
+    DomainRecord r;
+    r.id = "ais:persisted";
+    r.feed = "vessels";
+    r.coordinate = {31.5, 19.9};
+    r.observedAt = now.addSecs(-60);
+    r.course = 187.5;
+    {
+      DomainHistory history;
+      history.setPersistencePath(path);
+      history.ingest({r}, now);
+      history.persist();
+    }
+    // A fresh window instance (next session) restores the retained fixes.
+    DomainHistory restored(path);
+    QCOMPARE(restored.count(), 1);
+    const auto fixes = restored.fixes(r.id);
+    QCOMPARE(fixes.size(), 1);
+    QVERIFY(fixes.front().course);
+    QCOMPARE(*fixes.front().course, 187.5);
+    QCOMPARE(fixes.front().time, r.observedAt);
+    QCOMPARE(fixes.front().coordinate.latitude, 31.5);
+    auto delayed = restored.delayed(r, now.addSecs(-30));
+    QVERIFY(delayed);
+    QVERIFY(delayed->course);
+    QCOMPARE(*delayed->course, 187.5);
+    // A record with an unknown observation time still shows its retained fix:
+    // the track, not the metadata, supplies the displayed time.
+    r.observedAt = {};
+    delayed = restored.delayed(r, now.addSecs(-30));
+    QVERIFY(delayed);
+    QCOMPARE(delayed->observedAt, now.addSecs(-60));
+    // A corrupt file is ignored rather than crashing or inventing fixes.
+    QFile corrupt(path);
+    QVERIFY(corrupt.open(QIODevice::WriteOnly));
+    corrupt.write("{not json");
+    corrupt.close();
+    DomainHistory damaged(path);
+    QCOMPARE(damaged.count(), 0);
+  }
+  void aisParticularsReportStaticVoyageData() {
+    const auto table = QString(HELIOS_DOMAIN_SOURCE_DIR) + "/mmsi-mids.json";
+    QJsonObject row{
+        {"MessageType", "ShipStaticData"},
+        {"MetaData", QJsonObject{{"MMSI", 319156300},
+                                 {"ShipName", "Generated fixture"},
+                                 {"time_utc", "2026-10-15 10:00:00.000000000 +0000 UTC"}}},
+        {"Message",
+         QJsonObject{
+             {"ShipStaticData",
+              QJsonObject{
+                  {"Type", 37},
+                  {"MaximumStaticDraught", 3.3},
+                  {"Dimension", QJsonObject{{"A", 15}, {"B", 17}, {"C", 2}, {"D", 5}}},
+                  {"CallSign", "ZGIJ3"},
+                  {"ImoNumber", 9794549},
+                  {"Destination", "ANTIBES"},
+                  {"Eta",
+                   QJsonObject{{"Month", 11}, {"Day", 30}, {"Hour", 18}, {"Minute", 30}}}}}}}};
+    auto particulars = DomainParsers::aisParticulars(json(row));
+    QVERIFY(particulars);
+    QCOMPARE(particulars->mmsi, QString("319156300"));
+    QCOMPARE(particulars->details["Call sign"].toString(), QString("ZGIJ3"));
+    QCOMPARE(particulars->details["IMO number"].toString(), QString("9794549"));
+    QCOMPARE(particulars->details["Type"].toString(), QString("Pleasure craft (AIS type 37)"));
+    QCOMPARE(particulars->details["Draught"].toString(), QString("3.3 m"));
+    QCOMPARE(particulars->details["Dimensions"].toString(), QString("32 × 7 m"));
+    QCOMPARE(particulars->details["Destination"].toString(), QString("ANTIBES"));
+    QCOMPARE(particulars->details["ETA"].toString(), QString("11-30 18:30 (no year reported)"));
+    QCOMPARE(particulars->details["Flag"].toString(), QString("Cayman Islands"));
+    // Position reports are not particulars and produce no merge payload.
+    row["MessageType"] = "PositionReport";
+    row["Message"] =
+        QJsonObject{{"PositionReport", QJsonObject{{"Latitude", 0}, {"Longitude", 0}}}};
+    QVERIFY(!DomainParsers::aisParticulars(json(row)));
+    // The flag comes from the bundled ITU MID table, keyed by MMSI prefix.
+    QCOMPARE(DomainParsers::mmsiFlag(248123456, table), QString("Malta"));
+    QCOMPARE(DomainParsers::mmsiFlag(351555555, table), QString("Panama"));
+    QCOMPARE(DomainParsers::mmsiFlag(334555555, table), QString("Honduras"));
+    QCOMPARE(DomainParsers::mmsiFlag(232555555, table), QString("United Kingdom"));
+    QCOMPARE(DomainParsers::mmsiFlag(642555555, table), QString("Libya"));
+    QVERIFY(DomainParsers::mmsiFlag(299555555, table).isEmpty());
+    QVERIFY(DomainParsers::mmsiFlag(970555555, table).isEmpty());
+    QVERIFY(DomainParsers::mmsiFlag(248, table).isEmpty());
   }
   void offlineModeRejectsRemoteRequestsBeforeCredentialOrTransportWork() {
     DomainNetwork network(nullptr, false);

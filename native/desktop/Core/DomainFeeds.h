@@ -21,6 +21,9 @@ struct DomainRecord {
   QJsonObject details, raw;
   QVector<Coordinate> footprint;
   QVector<QVector<Coordinate>> paths;
+  // Reported true bearing in degrees when the source provides one (for example
+  // an AIS course over ground). Drives the vessel marker's orientation.
+  std::optional<double> course;
   QJsonObject json() const;
   std::optional<QJsonObject> missionJSON(QString *error = nullptr) const;
 };
@@ -58,6 +61,21 @@ DomainSnapshot reference(const QString &feed, const QString &root = {});
 DomainSnapshot transit(const QByteArray &bytes, const TransitProvider &provider,
                        QDateTime now = QDateTime::currentDateTimeUtc());
 std::optional<DomainRecord> ais(const QByteArray &bytes, QString *error = nullptr);
+// True when the payload is an AISStream service-level rejection rather than
+// an AIS message. The service's own text is never echoed into Helios messages.
+bool aisRejected(const QByteArray &bytes);
+// Vessel particulars reported in AIS ShipStaticData messages (call sign, IMO,
+// type, dimensions, draught, destination, ETA). Merged by the AIS socket into
+// the vessel's position record; there is no position in a static report.
+struct AisParticulars {
+  QString mmsi;
+  QJsonObject details;
+};
+std::optional<AisParticulars> aisParticulars(const QByteArray &bytes, QString *error = nullptr);
+// Display flag state derived from the MMSI registration prefix (ITU Appendix 43
+// MID table bundled with the application). Empty when the prefix is not a
+// known ship MID; AIS never transmits a flag itself.
+QString mmsiFlag(quint32 mmsi, const QString &table = {});
 QUrl cameraURL(const QString &url);
 QString mappedQuery(const QString &feed, Bounds bounds, QString *error = nullptr);
 } // namespace DomainParsers

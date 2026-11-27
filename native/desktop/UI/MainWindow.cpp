@@ -136,7 +136,7 @@ MainWindow::MainWindow(const QString &profile, bool networking, QWidget *parent)
         continue;
       }
       ++counts[record.feed];
-      markers.append({record.id, record.coordinate, record.altitude});
+      markers.append({record.id, record.coordinate, record.altitude, record.course});
       for (const auto &line : record.paths) {
         if (pathPoints >= 2500 || feedPoints.value(record.feed) >= 700 || line.size() < 2)
           continue;

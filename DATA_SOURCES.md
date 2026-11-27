@@ -36,6 +36,9 @@ reference data. The CMake build stages these files into the application:
   and original query were not recorded; future updates must record them.
 - `dams/`: 704 raw features from OpenInfraMap/OSM-derived data; the native loader
   admits 703 after duplicate rejection. ODbL 1.0 and source attribution apply.
+- `mmsi-mids.json`: MMSI registration-prefix (MID) to flag-state table for the
+  AIS vessel inspector, from public ITU Radio Regulations Appendix 43 listings
+  (cross-checked against e-navigation.nl). A display aid, not a registry.
 - `telegeography_submarine_cables/`: 712 raw cable features and 1,917 landing points,
   downloaded 24 May 2026. The loader admits 694 cable systems with geometry.
   **© TeleGeography — submarinecablemap.com, CC BY-NC-SA 3.0.** Commercial use requires

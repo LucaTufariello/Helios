@@ -8,6 +8,7 @@
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QGridLayout>
@@ -35,6 +36,9 @@
 namespace helios {
 DomainWindow::DomainWindow(const QString &profile, QWidget *parent, bool networking, bool workspace)
     : QDialog(parent), profile_(profile), network_(this, networking) {
+  // Retained vessel/transit fixes persist across sessions in the profile, so
+  // a past track accumulates while Helios runs instead of ending with it.
+  history_.setPersistencePath(QDir(profile_).filePath("DomainHistory/tracks.json"));
   setWindowTitle("Sources & observations");
   setObjectName("domainWindow");
   resize(1050, 700);
@@ -341,6 +345,7 @@ DomainWindow::DomainWindow(const QString &profile, QWidget *parent, bool network
   update();
 }
 DomainWindow::~DomainWindow() {
+  history_.persist();
   if (imageCancel_)
     imageCancel_->store(true);
   if (imageWatcher_) {

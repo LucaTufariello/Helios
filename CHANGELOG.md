@@ -1,5 +1,47 @@
 # Changelog
 
+## AIS link diagnostics and static-data subscription — 27 November 2026
+
+- The AIS source now reports its live link state in the Records status: the
+  connection phase (TLS, WebSocket upgrade, subscription sent), a running count
+  of received AIS messages and drops of unsupported message types. A stream
+  that connects but stays silent, or fails and reconnects, is now visible on
+  the spot instead of an ambiguous "connecting" line.
+- Service-side rejections and closes are surfaced explicitly (with the close
+  status code when the service sends one) and point at the stored key. The
+  rejection detection covers every AISStream error field shape; the service's
+  own text is never echoed into a Helios message.
+- The subscription now also requests `ShipStaticData`, so vessel particulars
+  (call sign, IMO, type, dimensions, draught, destination, ETA) actually arrive
+  live instead of being filtered out at the source.
+
+## Vessel particulars, flags and retained tracks — 27 November 2026
+
+- AIS vessel records now merge the particulars from `ShipStaticData` reports:
+  call sign, IMO number, ship type (decoded from the AIS type code), hull
+  dimensions, maximum draught, destination and ETA, each latest-reported and
+  labelled with its basis. Particulars never overwrite a reported position.
+- The flag state is derived from the MMSI registration prefix using a bundled
+  ITU Appendix 43 MID table (cross-checked against e-navigation.nl). AIS does
+  not transmit a flag: an unassigned prefix shows none instead of a guess.
+- Retained vessel/transit fixes persist in the profile
+  (`DomainHistory/tracks.json`) and the retention window grew from one hour to
+  seven days, so past tracks accumulate across sessions. Saves are throttled
+  (an abrupt exit can lose the last minute) and bounded: 240 fixes per object,
+  5,000 objects, 200,000 persisted fixes, unknown and nonmonotonic fixes
+  excluded. Playback still shows only actual observed fixes.
+
+## Vessel markers with reported direction — 27 November 2026
+
+- AIS vessel markers draw a MarineTraffic-style hull silhouette instead of the
+  plain square dot, rotated to the reported course over ground (true heading
+  when a slow or moored vessel reports no course). The icon lies in the ground
+  tangent plane, so it rotates with the map rather than the camera, and its
+  on-screen length stays near fourteen pixels at every zoom.
+- A missing or unavailable course keeps the plain dot; no direction is invented.
+  Retained playback fixes restore the bearing of the displayed fix, and the
+  reported course is retained in record JSON and the raw inspector fields.
+
 ## Marine SAR output — 26 November 2026
 
 - Terrain correction no longer applies SNAP's sea no-data option

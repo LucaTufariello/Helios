@@ -22,12 +22,35 @@ Show on map, Add evidence or Export record. Provider region
 actions focus the actual selected camera/transit provider's coverage area.
 Filtering sources or selecting a workspace section does not delete source data.
 
+Vessel markers draw a hull silhouette oriented by the reported course over
+ground (or true heading when a slow or moored vessel reports none). The icon
+rotates with the map, not the camera, and its reported bearing is the AIS
+value — an unreported course leaves the plain dot rather than inventing a
+direction. Retained playback fixes restore the bearing of the displayed fix.
+
+Vessel particulars come from two honest sources. The flag state is derived
+from the MMSI registration prefix (bundled ITU Appendix 43 MID table); AIS
+never transmits a flag, and an unassigned prefix shows none. Call sign, IMO
+number, ship type, dimensions, draught, destination and ETA are merged from
+the vessel's `ShipStaticData` reports into the same record — latest reported,
+never mixed into the retained fix's position — and appear in the inspector
+alongside the position, speed and course.
+
 Provider settings saves optional `firms` and `ais` keys through the
 existing platform credential adapter. It never writes keys to settings, mission
 documents, exports or logs. The fields do not display stored secrets. An
 unavailable operating-system secret store produces an explicit error; there is no
 plaintext fallback. AIS subscriptions and credentialed HTTP requests cannot
 redirect credentials to a different endpoint.
+
+The AIS socket reports its live link state in the source Records status: the
+connection phase (TLS, WebSocket upgrade, subscription), a running count of
+received AIS messages, and drops of unsupported message types. A rejected
+subscription or a service-side close names the cause and points at the stored
+key; the service's own error text is never echoed into a Helios message. The
+subscription asks for position reports from class A and class B transponders and
+for `ShipStaticData`, the basis of vessel particulars; repositioning the view
+never narrows it, so coverage does not depend on the current map extent.
 
 Successful snapshots show actual retrieval UTC, rejected-record counts, notices
 and attribution. Unknown observation times stay unknown. On provider failures,
@@ -54,9 +77,12 @@ observation time are never inferred from retrieval success.
 
 Follow selection updates the shared map's center while retaining its view
 parameters. Retained trails and playback use actual timestamped aircraft,
-vessel or transit fixes from this app session: at most one hour, 240 fixes per
-object and 5,000 objects. Unknown, stale, excessive-future and nonmonotonic fixes
-are excluded. Playback selects the last observed fix at or before the selected
+vessel or transit fixes from the last seven days, with at most 240 fixes per
+object and 5,000 objects. With a profile configured, the fixes persist in
+`DomainHistory/tracks.json` and accumulate across sessions; saves are
+throttled, so an abrupt exit can lose the last minute. Unknown, stale,
+excessive-future and nonmonotonic fixes are excluded. Playback selects the
+last observed fix at or before the selected
 time, without interpolation or extrapolation. The inspector labels retained
 positions and current metadata.
 Workspace restoration can retain a bounded pending follow target until that

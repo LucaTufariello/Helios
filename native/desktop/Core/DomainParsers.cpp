@@ -1,7 +1,9 @@
 #include "DomainFeeds.h"
 #include <QFile>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QMutex>
 #include <QRegularExpression>
 #include <QSet>
 #include <QTimeZone>
@@ -783,6 +785,185 @@ QUrl cameraURL(const QString &raw) {
     return url;
   return {};
 }
+namespace {
+QMutex flagTableMutex;
+QHash<quint32, QString> flagTable;
+bool flagTableTried = false;
+QHash<quint32, QString> loadFlagTable(const QString &path) {
+  QHash<quint32, QString> table;
+  QFile file(path);
+  if (!file.open(QIODevice::ReadOnly) || file.size() > 1024 * 1024)
+    return table;
+  const auto root = QJsonDocument::fromJson(file.readAll()).object();
+  const auto mids = root["mids"].toObject();
+  static const QRegularExpression parenthetical(" \\([^)]*\\)$");
+  for (auto i = mids.begin(); i != mids.end() && table.size() < 1000; ++i) {
+    bool ok = false;
+    const quint32 mid = i.key().toUInt(&ok);
+    auto name = i.value().toObject()["name"].toString().simplified();
+    if (ok && mid >= 200 && mid <= 775 && !name.isEmpty()) {
+      name.remove(parenthetical);
+      table.insert(mid, name);
+    }
+  }
+  return table;
+}
+QString shipTypeDescription(int type) {
+  const auto category = [=]() -> const char * {
+    if (type == 30)
+      return "Fishing";
+    if (type == 31)
+      return "Towing";
+    if (type == 32)
+      return "Towing (long/wide)";
+    if (type == 33)
+      return "Dredging";
+    if (type == 34)
+      return "Diving operations";
+    if (type == 35)
+      return "Military";
+    if (type == 36)
+      return "Sailing";
+    if (type == 37)
+      return "Pleasure craft";
+    if (type >= 20 && type <= 29)
+      return "Wing in ground";
+    if (type >= 40 && type <= 49)
+      return "High-speed craft";
+    if (type == 50)
+      return "Pilot";
+    if (type == 51)
+      return "Search and rescue";
+    if (type == 52)
+      return "Tug";
+    if (type == 53)
+      return "Port tender";
+    if (type == 54)
+      return "Anti-pollution";
+    if (type == 55)
+      return "Law enforcement";
+    if (type >= 60 && type <= 69)
+      return "Passenger";
+    if (type >= 70 && type <= 79)
+      return "Cargo";
+    if (type >= 80 && type <= 89)
+      return "Tanker";
+    if (type >= 90 && type <= 99)
+      return "Other";
+    return nullptr;
+  }();
+  if (!category)
+    return QString::number(type);
+  return QString::fromLatin1(category) + " (AIS type " + QString::number(type) + ")";
+}
+} // namespace
+QString mmsiFlag(quint32 mmsi, const QString &table) {
+  // Only a nine-digit ship identity carries a registration MID. Group/coast/
+  // handheld and emergency identities (0/1/8/9 prefixes) have no flag state.
+  if (mmsi < 100000000 || mmsi > 999999999)
+    return {};
+  const quint32 mid = mmsi / 1000000;
+  if (mid < 200 || mid > 775)
+    return {};
+  QMutexLocker lock(&flagTableMutex);
+  if (!table.isEmpty())
+    return loadFlagTable(table).value(mid);
+  if (!flagTableTried) {
+    flagTable = loadFlagTable(domainResourcePath("mmsi-mids.json"));
+    flagTableTried = true;
+  }
+  return flagTable.value(mid);
+}
+bool aisRejected(const QByteArray &bytes) {
+  if (bytes.size() > 256 * 1024)
+    return false;
+  const auto root = QJsonDocument::fromJson(bytes).object();
+  if (root.isEmpty())
+    return false;
+  for (auto i = root.begin(); i != root.end(); ++i)
+    if (i.key().contains("error", Qt::CaseInsensitive))
+      return true;
+  return false;
+}
+std::optional<AisParticulars> aisParticulars(const QByteArray &bytes, QString *error) {
+  if (bytes.size() > 256 * 1024) {
+    if (error)
+      *error = "AIS message exceeded its size limit.";
+    return {};
+  }
+  const auto root = QJsonDocument::fromJson(bytes).object();
+  if (aisRejected(bytes)) {
+    if (error)
+      *error = "AISStream rejected the subscription. Check the key in Provider Settings.";
+    return {};
+  }
+  if (root["MessageType"].toString() != "ShipStaticData")
+    return {};
+  const auto body = root["Message"].toObject()["ShipStaticData"].toObject(),
+             meta = root["MetaData"].toObject();
+  const auto mmsi = number(fallback(meta, "MMSI", body["UserID"]));
+  if (!mmsi || *mmsi != std::floor(*mmsi) || *mmsi < 10000 || *mmsi > 999999999) {
+    if (error)
+      error->clear();
+    return {};
+  }
+  AisParticulars out;
+  out.mmsi = QString::number(*mmsi, 'f', 0);
+  QJsonObject details{
+      {"Particulars basis", "AIS-reported static and voyage data; latest reported"}};
+  if (auto callSign = clean(fallback(meta, "CallSign", body["CallSign"]), 16); !callSign.isEmpty())
+    details["Call sign"] = callSign;
+  if (auto imo = number(body["ImoNumber"]); imo && *imo >= 1000000 && *imo <= 9999999)
+    details["IMO number"] = QString::number(*imo, 'f', 0);
+  else if (auto imoText = clean(body["Imo"], 16); !imoText.isEmpty())
+    details["IMO number"] = imoText;
+  if (auto type = number(body["Type"]); type && *type >= 0 && *type <= 255)
+    details["Type"] = shipTypeDescription(int(*type));
+  if (auto draught = number(body["MaximumStaticDraught"]);
+      draught && *draught >= 0 && *draught <= 25.5)
+    details["Draught"] = QString::number(*draught) + " m";
+  if (body["Dimension"].isObject()) {
+    const auto dimension = body["Dimension"].toObject();
+    const auto part = [&](const char *key) -> std::optional<double> {
+      auto value = number(fallback(dimension, key, dimension[QString(key).toLower()]));
+      return value && *value >= 0 && *value < 511 ? value : std::optional<double>{};
+    };
+    const auto bow = part("A"), stern = part("B"), port = part("C"), starboard = part("D");
+    if (bow && stern && port && starboard && (*bow + *stern) > 0)
+      details["Dimensions"] = QString::number(int(*bow + *stern)) + " × " +
+                              QString::number(int(*port + *starboard)) + " m";
+  }
+  if (auto destination = clean(body["Destination"], 80); !destination.isEmpty())
+    details["Destination"] = destination;
+  if (body["Eta"].isObject()) {
+    const auto eta = body["Eta"].toObject();
+    const auto field = [&](const char *key) -> std::optional<int> {
+      auto value = number(fallback(eta, key, eta[QString(key).toLower()]));
+      return value && *value >= 0 && *value <= 99 ? std::optional<int>{int(*value)}
+                                                  : std::optional<int>{};
+    };
+    const auto month = field("Month"), day = field("Day"), hour = field("Hour"),
+               minute = field("Minute");
+    // AIS marks unknown parts with month 0, day 0, hour 24 and minute 60.
+    if (month && *month > 0 && *month <= 12 && day && *day > 0 && *day <= 31) {
+      const auto two = [](int value) { return QString("%1").arg(value, 2, 10, QChar('0')); };
+      details["ETA"] =
+          two(*month) + "-" + two(*day) + " " + (hour && *hour < 24 ? two(*hour) : QString("--")) +
+          ":" + (minute && *minute < 60 ? two(*minute) : QString("--")) + " (no year reported)";
+    }
+  }
+  if (auto flag = mmsiFlag(quint32(*mmsi)); !flag.isEmpty())
+    details["Flag"] = flag;
+  if (details.size() <= 1) {
+    if (error)
+      error->clear();
+    return {}; // Nothing usable was reported; keep the position record unchanged.
+  }
+  out.details = details;
+  if (error)
+    error->clear();
+  return out;
+}
 std::optional<DomainRecord> ais(const QByteArray &bytes, QString *error) {
   if (bytes.size() > 256 * 1024) {
     if (error)
@@ -796,7 +977,7 @@ std::optional<DomainRecord> ais(const QByteArray &bytes, QString *error) {
     return {};
   }
   const auto root = document.object();
-  if (root.contains("error") || root.contains("Error")) {
+  if (aisRejected(bytes)) {
     if (error)
       *error = "AISStream rejected the subscription. Check the key in Provider Settings.";
     return {};
@@ -827,10 +1008,20 @@ std::optional<DomainRecord> ais(const QByteArray &bytes, QString *error) {
   }
   r.details = {{"MMSI", id},
                {"Position basis", "AIS-reported position; reception coverage is incomplete"}};
+  if (auto flag = mmsiFlag(quint32(*mmsi)); !flag.isEmpty())
+    r.details["Flag"] = flag + " (MMSI prefix " + QString::number(quint32(*mmsi) / 1000000) + ")";
   if (auto speed = number(body["Sog"]); speed && *speed >= 0 && *speed < 102.3)
     r.details["Speed"] = QString::number(*speed) + " kn";
-  if (auto course = number(body["Cog"]); course && *course >= 0 && *course < 360)
+  if (auto course = number(body["Cog"]); course && *course >= 0 && *course < 360) {
+    r.course = *course;
     r.details["Course"] = QString::number(*course) + "°";
+  } else if (auto heading = number(fallback(body, "TrueHeading", body["Heading"]));
+             heading && *heading >= 0 && *heading < 360) {
+    // A moored or slow vessel may report no course over ground; its true
+    // heading still orients the marker honestly.
+    r.course = *heading;
+    r.details["Course"] = QString::number(*heading) + "° (heading)";
+  }
   return r;
 }
 } // namespace helios::DomainParsers

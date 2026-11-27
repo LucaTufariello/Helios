@@ -8,6 +8,7 @@ namespace helios {
 DomainSocket::DomainSocket(QObject *parent) : QObject(parent) {
   socket_.setReadBufferSize(512 * 1024);
   connect(&socket_, &QSslSocket::encrypted, this, [this] {
+    link_ = "TLS established; WebSocket upgrade requested";
     QByteArray nonce(16, Qt::Uninitialized);
     for (auto &c : nonce)
       c = char(QRandomGenerator::system()->generate() & 255);
@@ -21,13 +22,17 @@ DomainSocket::DomainSocket(QObject *parent) : QObject(parent) {
   });
   connect(&socket_, &QSslSocket::readyRead, this, &DomainSocket::read);
   connect(&socket_, &QSslSocket::errorOccurred, this, [this] {
-    if (active_)
-      fail("AIS TLS connection is unavailable. Check the key or disable and enable the source to "
-           "reconnect.");
+    if (active_) {
+      const auto detail = socket_.errorString();
+      fail("AIS TLS connection is unavailable" +
+           (detail.isEmpty() ? QString() : " (" + detail + ")") +
+           ". Check the key or disable and enable the source to reconnect.");
+    }
   });
   connect(&socket_, &QSslSocket::disconnected, this, [this] {
     if (active_ && issue_.isEmpty())
-      fail("AIS connection closed. Retained positions are stale; refresh to reconnect.");
+      fail("AIS connection closed by the service; retained positions are stale. Check the "
+           "AISStream key in Provider Settings and refresh to reconnect.");
   });
   expire_.setInterval(15000);
   publish_.setSingleShot(true);
@@ -57,6 +62,8 @@ void DomainSocket::start(QString key) {
   }
   key_ = key;
   active_ = true;
+  link_ = "connecting (TLS)";
+  frames_ = unsupported_ = 0;
   started_ = QDateTime::currentDateTimeUtc();
   records_.clear();
   socket_.connectToHostEncrypted("stream.aisstream.io", 443);
@@ -70,6 +77,8 @@ void DomainSocket::start(QString key) {
 void DomainSocket::stop() {
   active_ = false;
   key_.clear();
+  link_.clear();
+  frames_ = unsupported_ = 0;
   socket_.abort();
   expire_.stop();
   publish_.stop();
@@ -86,9 +95,16 @@ void DomainSocket::stop() {
 void DomainSocket::fail(const QString &error) {
   issue_ = error;
   active_ = false;
+  link_ = "stopped";
   key_.clear();
   socket_.abort();
   emit changed();
+}
+QJsonObject DomainSocket::subscriptionMessage(const QString &key) {
+  return {{"APIKey", key},
+          {"BoundingBoxes", QJsonArray{QJsonArray{QJsonArray{-90, -180}, QJsonArray{90, 180}}}},
+          {"FilterMessageTypes", QJsonArray{"PositionReport", "StandardClassBPositionReport",
+                                            "ExtendedClassBPositionReport", "ShipStaticData"}}};
 }
 QByteArray DomainSocket::clientFrame(quint8 opcode, const QByteArray &payload) {
   if (payload.size() > 256 * 1024)
@@ -189,13 +205,10 @@ void DomainSocket::read() {
     }
     buffer_.remove(0, end + 4);
     handshake_ = true;
-    const QJsonObject subscription{
-        {"APIKey", key_},
-        {"BoundingBoxes", QJsonArray{QJsonArray{QJsonArray{-90, -180}, QJsonArray{90, 180}}}},
-        {"FilterMessageTypes", QJsonArray{"PositionReport", "StandardClassBPositionReport",
-                                          "ExtendedClassBPositionReport"}}};
-    socket_.write(clientFrame(1, QJsonDocument(subscription).toJson(QJsonDocument::Compact)));
+    socket_.write(
+        clientFrame(1, QJsonDocument(subscriptionMessage(key_)).toJson(QJsonDocument::Compact)));
     key_.clear();
+    link_ = "WebSocket accepted; AISStream subscription sent";
   }
   bool changed = false;
   int consumed = 0;
@@ -212,7 +225,11 @@ void DomainSocket::read() {
     }
     ++consumed;
     if (opcode == 8) {
-      fail("AIS closed the subscription. Refresh to reconnect.");
+      QString code = "no status code";
+      if (payload.size() >= 2)
+        code = "code " + QString::number(qFromBigEndian<quint16>(payload.constData()));
+      fail("AIS closed the subscription (" + code +
+           "). Check the AISStream key in Provider Settings; refresh to reconnect.");
       return;
     }
     if (opcode == 9) {
@@ -241,8 +258,16 @@ void DomainSocket::read() {
     }
     if (!final)
       continue;
+    ++frames_;
+    if (DomainParsers::aisRejected(fragmented_)) {
+      fail("AISStream rejected the subscription. Check the AISStream key in Provider Settings.");
+      return;
+    }
     QString error;
     auto record = DomainParsers::ais(fragmented_, &error);
+    std::optional<DomainParsers::AisParticulars> particulars;
+    if (!record && error.isEmpty())
+      particulars = DomainParsers::aisParticulars(fragmented_, &error);
     fragmented_.clear();
     fragmentedOpcode_ = 0;
     if (!error.isEmpty()) {
@@ -251,6 +276,13 @@ void DomainSocket::read() {
     }
     if (record) {
       lastMessage_ = QDateTime::currentDateTimeUtc();
+      // Particulars that arrived before the first position fold into the
+      // vessel's record; the position report remains the positional truth.
+      if (auto pending = particulars_.find(record->id); pending != particulars_.end()) {
+        for (auto i = pending->second.begin(); i != pending->second.end(); ++i)
+          record->details[i.key()] = i.value();
+        particulars_.erase(pending);
+      }
       records_[record->id] = {lastMessage_, *record};
       issue_.clear();
       changed = true;
@@ -261,7 +293,28 @@ void DomainSocket::read() {
             oldest = entry;
         records_.erase(oldest);
       }
-    }
+    } else if (particulars) {
+      const QString id = "ais:" + particulars->mmsi;
+      lastMessage_ = QDateTime::currentDateTimeUtc();
+      if (auto existing = records_.find(id); existing != records_.end()) {
+        // Static data refreshes the particulars but never the reported
+        // position: the record's retention still follows its last fix.
+        for (auto i = particulars->details.begin(); i != particulars->details.end(); ++i)
+          existing->second.details[i.key()] = i.value();
+      } else {
+        particulars_[id] = {lastMessage_, particulars->details};
+        if (particulars_.size() > 5000) {
+          auto oldest = particulars_.begin();
+          for (auto entry = particulars_.begin(); entry != particulars_.end(); ++entry)
+            if (entry->first < oldest->first)
+              oldest = entry;
+          particulars_.erase(oldest);
+        }
+      }
+      issue_.clear();
+      changed = true;
+    } else
+      ++unsupported_;
   }
   if (changed && !publish_.isActive())
     publish_.start();
@@ -276,9 +329,20 @@ DomainSnapshot DomainSocket::snapshot() const {
   out.source = "AISStream";
   out.retrievedAt = lastMessage_;
   out.error = issue_;
-  out.notices = {lastMessage_.isValid() ? "Actual received fixes retained for up to 15 minutes. "
-                                          "Reception gaps are not interpolated."
-                                        : "Connecting; awaiting actual AIS reports."};
+  // The link phase and live counters make a silent or failing stream visible
+  // in the Records status instead of an ambiguous "connecting" line.
+  const auto stats =
+      QString::number(frames_) + " AIS messages received" +
+      (unsupported_ ? " · " + QString::number(unsupported_) + " unsupported types dropped"
+                    : QString());
+  if (lastMessage_.isValid())
+    out.notices = {"AIS link: " + link_ + " · " + stats,
+                   "Actual received fixes retained for up to 15 minutes. Reception gaps are "
+                   "not interpolated."};
+  else if (!link_.isEmpty())
+    out.notices = {"AIS link: " + link_ + " · " + stats};
+  else
+    out.notices = {"Connecting; awaiting actual AIS reports."};
   for (const auto &value : records_)
     out.records.append(value.second);
   return out;

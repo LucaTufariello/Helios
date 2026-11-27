@@ -58,6 +58,7 @@ QJsonObject DomainRecord::json() const {
                             ? QJsonValue(observedAt.toUTC().toString(Qt::ISODateWithMs))
                             : QJsonValue();
   value["altitude"] = altitude ? QJsonValue(*altitude) : QJsonValue();
+  value["course"] = course ? QJsonValue(*course) : QJsonValue();
   QJsonArray outline, lines;
   for (auto p : footprint)
     outline.append(p.json());

@@ -29,6 +29,10 @@ struct MapMarker {
   QString id;
   Coordinate coordinate;
   std::optional<double> altitude;
+  // Reported true bearing in degrees. Present only for moving reports (an AIS
+  // course); such markers draw a direction-bearing vessel silhouette instead
+  // of the plain square dot.
+  std::optional<double> heading;
 };
 class MapWidget : public QRhiWidget {
   Q_OBJECT
